@@ -115,8 +115,8 @@ static const ResolutionEntry g_SupportedResolutions[] = {
 };
 
 static const UINT g_NumResolutions = ARRAYSIZE(g_SupportedResolutions);
-static const UINT VDD_MAX_MODES = g_NumResolutions + 1;
-static const UINT VDD_EDID_BYTES = 128 * (1 + (VDD_MAX_MODES + 4) / 5);
+static const UINT VDD_MAX_MODES = 2 * g_NumResolutions + 3;
+static const UINT VDD_EDID_BYTES = 128 * (2 + (VDD_MAX_MODES + 4) / 5);
 
 struct RefreshRateEntry {
     UINT numerator;
@@ -214,7 +214,10 @@ typedef struct _VDD_SWAP_PROC {
     UINT                width;
     UINT                height;
     UINT                stride;
+    DXGI_FORMAT         format;
+    UINT                outputRange;
     IDDCX_SWAPCHAIN     hSwapChain;
+    volatile LONG       departing;
     HANDLE              hAvailableEvent;    /* from pInArgs->hNextSurfaceAvailable */
     HANDLE              hTerminateEvent;
     HANDLE              hThread;
@@ -249,12 +252,15 @@ typedef struct _VDD_SWAP_PROC {
     BOOL                bGpuPoolReady;
     BOOL                bGpuPoolFailed;
     BOOL                bGpuCapsSent;
+    BOOL                bGpuPresented;
     BOOL                bGpuHasFrame;
     BOOL                bGpuSourceKnown;
     BOOL                bGpuSourceCompatible;
+    BOOL                gpuTextureSupported;
     BOOL                gpuResizeSupported;
     BOOL                gpuScreenshotSupported;
     BOOL                gpuModeNotified;
+    DisplayGpuPacket    initialSize;
     DisplayGpuPacket    gpuControl;
     UINT                gpuControlBytes;
     HANDLE              hGpuIoThread;
@@ -302,6 +308,9 @@ typedef struct _VDD_DEVICE_CONTEXT {
     volatile LONG       fullModes;
     volatile LONG       stopping;
     volatile LONG       reconfiguring;
+    BOOL                hdrSupported;
+    volatile LONG       directHdrSupported;
+    volatile LONG       directRefreshSupported;
     BOOL                swapChanging;
 
     /* Recovery: if no AssignSwapChain arrives within 5s of Unassign,
@@ -328,6 +337,9 @@ struct MonitorContextWrapper
     ResolutionEntry modes[VDD_MAX_MODES];
     UINT modeCount;
     BOOL matchWindow;
+    BOOL hdr;
+    volatile LONG outputRange;
+    BOOL directRefresh;
 };
 
 WDF_DECLARE_CONTEXT_TYPE(MonitorContextWrapper);

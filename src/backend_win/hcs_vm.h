@@ -77,6 +77,9 @@ typedef struct {
     HANDLE      start_thread;
     BOOL        network_cleaned;  /* TRUE after network teardown (idempotent guard) */
     BOOL        agent_online;     /* TRUE when persistent agent connection is active */
+    volatile LONG display_monitor_state;
+    volatile LONG display_hdr_state;
+    volatile LONG sas_supported;
     BOOL        idd_ready;        /* TRUE once the agent reports the display driver is up (idd_status:ok) */
     BOOL        is_template;     /* TRUE = template VM (sysprep after install) */
     BOOL        install_complete; /* TRUE after guest agent first comes online */
@@ -108,6 +111,10 @@ typedef struct {
     BOOL        ssh_deploy_key;          /* TRUE = deploy the AppSandbox public key to the guest */
     volatile BOOL ssh_key_deployed;      /* TRUE once the guest agent has written authorized_keys */
     wchar_t     ssh_pubkey[512];         /* AppSandbox public-key line to deploy (ed25519) */
+    volatile LONG disk_resize_supported;
+    volatile LONG agent_version;
+    volatile LONG legacy_disk_resize_supported;
+    BOOL        state_save_pending;
 } VmInstance;
 
 /* Initialize HCS - loads computecore.dll dynamically.

@@ -5,13 +5,17 @@
  * tray icon. All VM orchestration is in asb_core.c (the core library).
  */
 
+#include <winsock2.h>
+#include "file_transfer.h"
 #include "ui.h"
 #include "asb_core.h"
 #include "asb_events.h"
+#include "agent_version.h"
+#include "api_contract.h"
+#include "api_json.h"
 #include "headless.h"
 #include "resource.h"
 #include "hcs_vm.h"
-#include "hcn_network.h"
 #include "snapshot.h"
 #include "vm_display.h"
 #include "vm_display_idd.h"
@@ -41,8 +45,11 @@ static HWND g_hwnd_main = NULL;
 static HINSTANCE g_hInstance = NULL;
 
 /* Minimum window size */
-static int g_min_width = 0;
-static int g_min_height = 0;
+static int g_rows_height, g_max_rows_height, g_user_rows_height, g_dialog_height;
+static SIZE g_grid_size = {1280, 800};
+static int g_list_width;
+static BOOL g_sizing, g_restore_size;
+static int g_before_dialog_height;
 
 /* Display windows (indexed parallel to the library's VM array) */
 static VmDisplay *g_displays[ASB_MAX_VMS];
@@ -51,7 +58,17 @@ static UINT64 g_display_vm_ids[ASB_MAX_VMS];
 static unsigned g_core_subscription;
 static LONG g_refresh_pending;
 static int g_command_depth;
+static BOOL g_grid_active;
+static UINT64 g_grid_focus;
+static BOOL g_grid_fullscreen;
+static WINDOWPLACEMENT g_main_placement;
+static LONG_PTR g_main_style;
+static wchar_t *g_pending_grid;
+static wchar_t *g_grid_status;
+static wchar_t *g_vm_menu;
+#define IDT_VIEWER_GRID 1
 #define WM_CORE_CHANGED (WM_APP + 32)
+#define WM_VM_MENU (WM_APP + 34)
 
 /* Custom window messages */
 #define WM_VM_STATE_CHANGED    (WM_APP + 1)
@@ -73,6 +90,8 @@ static int g_command_depth;
 /* Tray */
 #define TRAY_CMD_SHOW          1
 #define TRAY_CMD_EXIT          2
+#define TRAY_CMD_GRID          3
+#define TRAY_CMD_START_BASE    50
 #define TRAY_CMD_CONNECT_BASE  100
 #define TRAY_CMD_SHUTDOWN_BASE 200
 #define TRAY_CMD_STOP_BASE     300
@@ -137,6 +156,10 @@ static void reconcile_displays(void)
     VmDisplayIdd *idd[ASB_MAX_VMS] = {0};
     UINT64 ids[ASB_MAX_VMS] = {0};
     int i;
+    if (g_grid_focus) {
+        VmInstance *target = asb_find_vm_by_id(g_grid_focus);
+        if (!target || !target->running) g_grid_focus = 0;
+    }
     for (i = 0; i < ASB_MAX_VMS; ++i) {
         VmInstance *vm = asb_find_vm_by_id(g_display_vm_ids[i]);
         int idx = vm ? asb_vm_index((AsbVm)vm) : -1;
@@ -272,6 +295,7 @@ static void build_host_info_json(JsonBuilder *jb)
     asb_default_disk_directory(base_dir, MAX_PATH);
     free_gb = query_disk_free_gb(base_dir);
 
+    asb_api_append_mcp_info(jb);
     jb_int(jb, L"hostCores", (int)host_cores);
     jb_int(jb, L"hostRamMb", (int)host_ram_mb);
     jb_int(jb, L"vmCores", (int)vm_cores);
@@ -325,13 +349,22 @@ static void build_vm_json(JsonBuilder *jb, int i)
     asb_resource_id_format_w(v->unique_id,v->is_template,id);
     jb_string(jb, L"id", id);
     jb_string(jb, L"name", v->name);
-    jb_string(jb, L"osType", v->os_type);
+    jb_string(jb, L"osType", asb_api_guest_os_type(v->os_type));
+    jb_string(jb, L"osName", asb_api_guest_os_name(v->os_type));
     asb_vm_disk_directory(asb_vm_get(i), disk_directory, MAX_PATH);
     jb_string(jb, L"diskDirectory", disk_directory);
     jb_bool(jb, L"running", v->running);
     jb_bool(jb, L"starting", v->starting);
     jb_bool(jb, L"shuttingDown", v->shutdown_requested);
     jb_bool(jb, L"agentOnline", v->agent_online);
+    jb_bool(jb, L"displayReady", v->idd_ready);
+    jb_bool(jb, L"displayOpen", ui_display_is_open(v->unique_id));
+    char version[ASB_AGENT_VERSION_TEXT_SIZE];
+    wchar_t version_w[ASB_AGENT_VERSION_TEXT_SIZE];
+    asb_agent_version_format((uint32_t)v->agent_version, version);
+    swprintf_s(version_w, ARRAYSIZE(version_w), L"%S", version);
+    jb_string(jb, L"agentVersion", version_w);
+    jb_string(jb, L"diskResizeAgentError", v->disk_resize_supported ? L"" : L"" ASB_DISK_GROW_AGENT_ERROR);
     jb_int(jb, L"ramMb", (int)v->ram_mb);
     jb_int(jb, L"hddGb", (int)v->hdd_gb);
     jb_int(jb, L"cpuCores", (int)v->cpu_cores);
@@ -498,56 +531,14 @@ static void send_host_info(void)
     webview2_post(buf);
 }
 
-/* IF_TYPE constants */
-#ifndef IF_TYPE_ETHERNET_CSMACD
-#define IF_TYPE_ETHERNET_CSMACD 6
-#endif
-#ifndef IF_TYPE_IEEE80211
-#define IF_TYPE_IEEE80211 71
-#endif
-
-typedef struct {
-    wchar_t names[32][256];
-    int count;
-    int first_eth;
-    int first_wifi;
-} AdapterList;
-
-static void adapter_enum_cb(const wchar_t *name, int if_type, void *ctx)
-{
-    AdapterList *al = (AdapterList *)ctx;
-    if (al->count >= 32) return;
-    wcscpy_s(al->names[al->count], 256, name);
-    if (if_type == IF_TYPE_ETHERNET_CSMACD && al->first_eth < 0)
-        al->first_eth = al->count + 1;
-    else if (if_type == IF_TYPE_IEEE80211 && al->first_wifi < 0)
-        al->first_wifi = al->count + 1;
-    al->count++;
-}
-
 static void send_adapters(void)
 {
-    wchar_t buf[8192];
+    wchar_t buf[32768];
     JsonBuilder jb;
-    AdapterList al;
-    int def_idx, i;
-
-    al.count = 0; al.first_eth = -1; al.first_wifi = -1;
-    hcn_enum_adapters(adapter_enum_cb, &al);
-    def_idx = (al.first_eth >= 0) ? al.first_eth : (al.first_wifi >= 0) ? al.first_wifi : 0;
-
-    jb_init(&jb, buf, 8192);
+    jb_init(&jb, buf, ARRAYSIZE(buf));
     jb_object_begin(&jb);
     jb_string(&jb, L"type", L"adapters");
-    jb_array_begin(&jb, L"adapters");
-    for (i = 0; i < al.count; i++) {
-        if (i > 0) jb_append(&jb, L",");
-        jb_append(&jb, L"\"");
-        jb_append_escaped(&jb, al.names[i]);
-        jb_append(&jb, L"\"");
-    }
-    jb_array_end(&jb);
-    jb_int(&jb, L"defaultIndex", def_idx);
+    asb_api_append_network_choices(&jb);
     jb_object_end(&jb);
     webview2_post(buf);
 }
@@ -569,7 +560,9 @@ static void send_templates(void)
         asb_template_id_format_w(asb_template_id(i),template_id);
         jb_string(&jb,L"id",template_id);
         jb_string(&jb, L"name", asb_template_name(i));
-        jb_string(&jb, L"osType", asb_template_os_type(i));
+        jb_string(&jb, L"osType", asb_api_guest_os_type(asb_template_os_type(i)));
+        jb_string(&jb, L"osName", asb_api_guest_os_name(asb_template_os_type(i)));
+        jb_int(&jb, L"hddGb", (int)asb_template_hdd_gb(i));
         jb_object_end(&jb);
     }
     jb_array_end(&jb);
@@ -633,25 +626,6 @@ static void send_full_state(void)
         jb.count++;
     }
 
-    /* Adapters */
-    {
-        AdapterList al;
-        int def_idx;
-        al.count = 0; al.first_eth = -1; al.first_wifi = -1;
-        hcn_enum_adapters(adapter_enum_cb, &al);
-        def_idx = (al.first_eth >= 0) ? al.first_eth : (al.first_wifi >= 0) ? al.first_wifi : 0;
-
-        jb_array_begin(&jb, L"adapters");
-        for (i = 0; i < al.count; i++) {
-            if (i > 0) jb_append(&jb, L",");
-            jb_append(&jb, L"\"");
-            jb_append_escaped(&jb, al.names[i]);
-            jb_append(&jb, L"\"");
-        }
-        jb_array_end(&jb);
-        jb_int(&jb, L"defaultAdapter", def_idx);
-    }
-
     /* Templates */
     {
         int tc = asb_template_count();
@@ -663,12 +637,15 @@ static void send_full_state(void)
             asb_template_id_format_w(asb_template_id(i),template_id);
             jb_string(&jb,L"id",template_id);
             jb_string(&jb, L"name", asb_template_name(i));
-            jb_string(&jb, L"osType", asb_template_os_type(i));
+            jb_string(&jb, L"osType", asb_api_guest_os_type(asb_template_os_type(i)));
+            jb_string(&jb, L"osName", asb_api_guest_os_name(asb_template_os_type(i)));
+            jb_int(&jb, L"hddGb", (int)asb_template_hdd_gb(i));
             jb_object_end(&jb);
         }
         jb_array_end(&jb);
     }
 
+    asb_api_append_network_choices(&jb);
     jb_object_end(&jb);
     webview2_post(buf);
 }
@@ -701,6 +678,35 @@ static void ui_show_alert(const wchar_t *message)
             PostMessageW(g_hwnd_main, WM_SHOW_ALERT, 0, (LPARAM)copy);
         }
     }
+}
+
+static void send_vm_edit_result(const wchar_t *json, const wchar_t *error)
+{
+    int request_id = 0;
+    wchar_t reply[1024];
+    JsonBuilder jb;
+    json_get_int(json, L"requestId", &request_id);
+    jb_init(&jb, reply, ARRAYSIZE(reply));
+    jb_object_begin(&jb);
+    jb_string(&jb, L"type", L"vmEditResult");
+    jb_int(&jb, L"requestId", request_id);
+    jb_string(&jb, L"error", error ? error : L"");
+    jb_object_end(&jb);
+    webview2_post(reply);
+}
+
+static void send_force_stop_check(const VmInstance *vm, BOOL transfers_pending)
+{
+    wchar_t reply[256], id[ASB_TEMPLATE_ID_TEXT_SIZE];
+    JsonBuilder jb;
+    asb_resource_id_format_w(vm->unique_id,vm->is_template,id);
+    jb_init(&jb,reply,ARRAYSIZE(reply));
+    jb_object_begin(&jb);
+    jb_string(&jb,L"type",L"forceStopCheck");
+    jb_string(&jb,L"vmId",id);
+    jb_bool(&jb,L"transfersPending",transfers_pending);
+    jb_object_end(&jb);
+    webview2_post(reply);
 }
 
 /* ---- Display connections ---- */
@@ -744,22 +750,23 @@ static void do_connect_rdp(int idx)
     if (!g_displays[idx]) ui_log(L"Error: Failed to create RDP display window.");
 }
 
-static void do_connect_idd(int idx)
+static void do_connect_idd(int idx, const VmDisplayGrid *grid)
 {
     VmInstance *v;
     if (idx < 0 || idx >= asb_vm_count()) return;
     v = asb_vm_instance(asb_vm_get(idx));
     if (!v || !v->running) { ui_log(L"VM \"%s\" is not running.", v ? v->name : L"?"); return; }
     if (g_idd_displays[idx] && vm_display_idd_is_active(g_idd_displays[idx])) {
-        vm_display_idd_focus(g_idd_displays[idx]);
+        if (grid) vm_display_idd_set_grid(g_idd_displays[idx],grid);
+        else if (!v->shutdown_requested) vm_display_idd_focus(g_idd_displays[idx]);
         return;
     }
+    if (v->shutdown_requested) return;
     safe_destroy_idd(idx);
     ui_log(L"Opening IDD display for \"%s\"...", v->name);
     g_display_vm_ids[idx] = v->unique_id;
-    g_idd_displays[idx] = vm_display_idd_create(v, g_hInstance, g_hwnd_main);
+    g_idd_displays[idx] = vm_display_idd_create(v, g_hInstance, g_hwnd_main, grid);
     if (!g_idd_displays[idx]) ui_log(L"Error: Failed to create IDD display window.");
-    asb_events_changed();
 }
 
 /* User-initiated Connect: open BOTH the IDD display and the RDP
@@ -781,7 +788,7 @@ static void do_connect_vm(int idx)
     reconcile_displays();
     if (idx < 0 || idx >= asb_vm_count()) return;
     vm = asb_vm_instance(asb_vm_get(idx));
-    if (!vm || !vm->running) return;
+    if (!vm || !vm->running || vm->is_template) return;
     asb_vm_set_display_suppressed((AsbVm)vm, FALSE);
     /* Direct ISO->VHDX flow boots straight into the configured rootfs with
        IDD live from the start, so the RDP fallback window is no longer
@@ -789,29 +796,42 @@ static void do_connect_vm(int idx)
        for the RDP-over-named-pipe pattern but are no longer invoked.
        The g_displays[]/safe_destroy_rdp cleanup paths remain inert
        because nothing populates the slots. */
-    do_connect_idd(idx);
+    if (g_grid_active) {
+        g_grid_focus=vm->unique_id;
+        if (IsIconic(g_hwnd_main)) ShowWindow(g_hwnd_main,SW_RESTORE);
+        SetForegroundWindow(g_hwnd_main);
+        wchar_t id[ASB_VM_ID_TEXT_SIZE], message[96];
+        asb_vm_id_format_w(vm->unique_id,id);
+        swprintf_s(message,ARRAYSIZE(message),L"{\"type\":\"gridOpen\",\"vmId\":\"%ls\"}",id);
+        webview2_post(message);
+    } else do_connect_idd(idx, NULL);
+}
+
+static VmDisplayIdd *viewer_for_vm(UINT64 id)
+{
+    for (int i=0;i<ASB_MAX_VMS;++i)
+        if (g_display_vm_ids[i]==id && g_idd_displays[i]) return g_idd_displays[i];
+    return NULL;
 }
 
 BOOL ui_display_is_open(UINT64 id)
 {
-    int i;
-    for (i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_display_vm_ids[i] == id && g_idd_displays[i])
-            return vm_display_idd_is_open(g_idd_displays[i]);
-    return FALSE;
+    return vm_display_idd_is_open(viewer_for_vm(id));
 }
 BOOL ui_display_open(UINT64 id)
 {
-    VmInstance *vm;
-    int i;
-    reconcile_displays();
-    vm = asb_find_vm_by_id(id);
-    if (!vm) return FALSE;
+    VmInstance *vm = asb_find_vm_by_id(id);
+    if (!vm || !vm->running || vm->is_template) return FALSE;
     do_connect_vm(asb_vm_index((AsbVm)vm));
-    for (i = 0; i < ASB_MAX_VMS; ++i)
-        if (g_display_vm_ids[i] == id && g_idd_displays[i])
-            return vm_display_idd_is_active(g_idd_displays[i]);
-    return FALSE;
+    return g_grid_active || vm_display_idd_is_active(viewer_for_vm(id));
+}
+BOOL ui_display_is_fullscreen(UINT64 id)
+{
+    return vm_display_idd_is_fullscreen(viewer_for_vm(id));
+}
+BOOL ui_display_set_fullscreen(UINT64 id,BOOL enabled)
+{
+    return vm_display_idd_set_fullscreen(viewer_for_vm(id),enabled);
 }
 void ui_display_close(UINT64 id)
 {
@@ -824,6 +844,248 @@ void ui_display_close(UINT64 id)
         g_display_vm_ids[i] = 0;
     }
     asb_events_changed();
+}
+
+BOOL ui_make_borderless(HWND hwnd,WINDOWPLACEMENT *placement,LONG_PTR *style)
+{
+    placement->length=sizeof(*placement);
+    if (!GetWindowPlacement(hwnd,placement)) return FALSE;
+    *style=GetWindowLongPtrW(hwnd,GWL_STYLE);
+    SetWindowLongPtrW(hwnd,GWL_STYLE,(*style & ~(WS_OVERLAPPEDWINDOW|WS_MAXIMIZE|WS_MINIMIZE))|WS_POPUP);
+    return TRUE;
+}
+
+void ui_restore_window(HWND hwnd,const WINDOWPLACEMENT *placement,LONG_PTR style)
+{
+    SetWindowLongPtrW(hwnd,GWL_STYLE,style);
+    SetWindowPlacement(hwnd,placement);
+    SetWindowPos(hwnd,NULL,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+}
+
+BOOL ui_fit_fullscreen(HWND hwnd,HMONITOR target)
+{
+    MONITORINFO monitor={sizeof(monitor)};
+    if (!GetMonitorInfoW(target,&monitor)) return FALSE;
+    return SetWindowPos(hwnd,NULL,monitor.rcMonitor.left,monitor.rcMonitor.top,
+        monitor.rcMonitor.right-monitor.rcMonitor.left,monitor.rcMonitor.bottom-monitor.rcMonitor.top,
+        SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+}
+
+static void fit_main_window(void)
+{
+    HWND hwnd = g_hwnd_main;
+    if (!hwnd || g_grid_fullscreen || g_sizing || IsIconic(hwnd) || IsZoomed(hwnd)) return;
+    RECT frame, client;
+    MONITORINFO info = {sizeof(info)};
+    if (!GetWindowRect(hwnd, &frame) || !GetClientRect(hwnd, &client) ||
+        !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info)) return;
+    int dpi = GetDpiForWindow(hwnd);
+    int border = frame.bottom - frame.top - client.bottom;
+    int height = g_grid_active ? g_grid_size.cy : g_rows_height;
+    if (!g_grid_active && g_max_rows_height && g_user_rows_height)
+        height = min(g_user_rows_height, g_max_rows_height);
+    int width = frame.right - frame.left;
+    if (!height && !g_dialog_height) return;
+    if (g_grid_active || g_list_width) {
+        int cx = g_grid_active ? g_grid_size.cx : g_list_width;
+        width = min(MulDiv(cx, dpi, 96) + width - client.right, info.rcWork.right - info.rcWork.left);
+        if (!g_grid_active) g_list_width = 0;
+    }
+    if (g_dialog_height) {
+        if (!g_before_dialog_height) g_before_dialog_height = MulDiv(client.bottom, 96, dpi);
+        height = max(height, max(g_dialog_height, g_before_dialog_height));
+    }
+    int target = min(MulDiv(height, dpi, 96) + border, info.rcWork.bottom - info.rcWork.top);
+    if (width != frame.right - frame.left || target != frame.bottom - frame.top)
+        SetWindowPos(hwnd, NULL, 0, 0, width, target, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static BOOL set_grid_fullscreen(HMONITOR target)
+{
+    if (!target) {
+        if (!g_grid_fullscreen) return TRUE;
+        g_grid_fullscreen=FALSE;
+        ui_restore_window(g_hwnd_main,&g_main_placement,g_main_style);
+        if (g_grid_active) fit_main_window();
+    } else {
+        if (!g_grid_fullscreen && !ui_make_borderless(g_hwnd_main,&g_main_placement,&g_main_style)) return FALSE;
+        if (!ui_fit_fullscreen(g_hwnd_main,target)) {
+            if (!g_grid_fullscreen) ui_restore_window(g_hwnd_main,&g_main_placement,g_main_style);
+            return FALSE;
+        }
+        g_grid_fullscreen=TRUE;
+    }
+    webview2_post(g_grid_fullscreen ? L"{\"type\":\"gridWindowState\",\"fullscreen\":true}" :
+        L"{\"type\":\"gridWindowState\",\"fullscreen\":false}");
+    return TRUE;
+}
+
+static void exit_viewer_grid(void)
+{
+    if (!g_grid_active) return;
+    g_grid_active=FALSE;
+    g_grid_focus=0;
+    free(g_grid_status);
+    g_grid_status=NULL;
+    for (int i=0;i<ASB_MAX_VMS;++i)
+        vm_display_idd_request_close(g_idd_displays[i]);
+    for (int i=0;i<ASB_MAX_VMS;++i) {
+        if (g_idd_displays[i]) ui_display_close(g_display_vm_ids[i]);
+    }
+    set_grid_fullscreen(NULL);
+    fit_main_window();
+}
+
+BOOL ui_grid_active(void)
+{
+    return g_grid_active;
+}
+
+const wchar_t *ui_grid_status(void)
+{
+    return g_grid_status;
+}
+
+HMONITOR ui_grid_monitor(void)
+{
+    if (!g_grid_fullscreen || !IsWindowVisible(g_hwnd_main) || IsIconic(g_hwnd_main)) return NULL;
+    return MonitorFromWindow(g_hwnd_main,MONITOR_DEFAULTTONULL);
+}
+
+BOOL ui_show_grid(HMONITOR target,UINT64 expanded)
+{
+    if (!webview2_is_ready() || g_pending_grid) return FALSE;
+    if (IsIconic(g_hwnd_main)) ShowWindow(g_hwnd_main,SW_RESTORE);
+    else if (!IsWindowVisible(g_hwnd_main)) ShowWindow(g_hwnd_main,SW_SHOW);
+    RECT client;
+    int list_width = !g_grid_active && !IsZoomed(g_hwnd_main) && GetClientRect(g_hwnd_main, &client)
+        ? MulDiv(client.right, 96, GetDpiForWindow(g_hwnd_main)) : 0;
+    if (!set_grid_fullscreen(target)) return FALSE;
+    if (!g_grid_active) g_list_width = list_width;
+    g_grid_active=TRUE;
+    SetForegroundWindow(g_hwnd_main);
+    wchar_t id[ASB_VM_ID_TEXT_SIZE]=L"all",message[96];
+    if (expanded) asb_vm_id_format_w(expanded,id);
+    swprintf_s(message,ARRAYSIZE(message),L"{\"type\":\"gridOpen\",\"expandedVmId\":\"%ls\"}",id);
+    webview2_post(message);
+    return TRUE;
+}
+
+static BOOL json_vm_index(const wchar_t *json, int *idx)
+{
+    wchar_t id[ASB_TEMPLATE_ID_TEXT_SIZE];
+    BOOL template_resource=json_has_key(json,L"templateId");
+    if (template_resource && json_has_key(json,L"vmId")) return FALSE;
+    if (!json_get_string(json,template_resource?L"templateId":L"vmId",id,ARRAYSIZE(id))) return FALSE;
+    VmInstance *instance=asb_find_vm_by_id(template_resource?asb_template_id_parse_w(id):asb_vm_id_parse_w(id));
+    if (!instance || !!instance->is_template!=!!template_resource) return FALSE;
+    *idx = asb_vm_index((AsbVm)instance);
+    return *idx >= 0;
+}
+
+static void post_vm_menu_action(const wchar_t *id, const wchar_t *action)
+{
+    wchar_t reply[160];
+    swprintf_s(reply, ARRAYSIZE(reply), L"{\"type\":\"vmContextAction\",\"vmId\":\"%ls\",\"menuAction\":\"%ls\"}", id, action);
+    webview2_post(reply);
+}
+
+static void show_vm_menu(HWND hwnd,const wchar_t *message)
+{
+    ApiJsonToken tokens[32];
+    ApiJson json;
+    int x,y,width,height;
+    if (!g_grid_active || !api_json_parse(&json,message,tokens,ARRAYSIZE(tokens)) ||
+        !api_json_int(&json,api_json_field(&json,0,L"x"),&x) ||
+        !api_json_int(&json,api_json_field(&json,0,L"y"),&y) ||
+        !api_json_int(&json,api_json_field(&json,0,L"width"),&width) || width<=0 || x<0 || x>width ||
+        !api_json_int(&json,api_json_field(&json,0,L"height"),&height) || height<=0 || y<0 || y>height) return;
+    int idx;
+    if (!json_vm_index(message,&idx)) return;
+    VmInstance *vm=asb_vm_instance(asb_vm_get(idx));
+    if (!vm) return;
+    UINT64 identity=vm->unique_id;
+    VmDisplayIdd *display=viewer_for_vm(identity);
+    UINT_PTR token=vm_display_idd_token(display);
+    HMENU menu=vm_display_idd_options_menu(display);
+    if (!menu) return;
+    RECT bounds;
+    GetClientRect(hwnd,&bounds);
+    POINT pt={MulDiv(x,bounds.right,width),MulDiv(y,bounds.bottom,height)};
+    ClientToScreen(hwnd,&pt);
+    int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,pt.x,pt.y,0,hwnd,NULL);
+    DestroyMenu(menu);
+    if (choice<=0 || !token || !IsWindow(hwnd) || !g_grid_active) return;
+    display=viewer_for_vm(identity);
+    if (token==vm_display_idd_token(display)) vm_display_idd_select_option(display,(UINT)choice);
+}
+
+static BOOL grid_screen_rect(const ApiJson *json,int item,int width,int height,const RECT *client,RECT *rect)
+{
+    int left,top,right,bottom;
+    if (!api_json_int(json,api_json_field(json,item,L"left"),&left) ||
+        !api_json_int(json,api_json_field(json,item,L"top"),&top) ||
+        !api_json_int(json,api_json_field(json,item,L"right"),&right) ||
+        !api_json_int(json,api_json_field(json,item,L"bottom"),&bottom) ||
+        left<0 || top<0 || right>width || bottom>height || left>=right || top>=bottom) return FALSE;
+    SetRect(rect,MulDiv(left,client->right,width),MulDiv(top,client->bottom,height),
+        MulDiv(right,client->right,width),MulDiv(bottom,client->bottom,height));
+    MapWindowPoints(g_hwnd_main,NULL,(POINT *)rect,2);
+    return !IsRectEmpty(rect);
+}
+
+static void update_viewer_grid(const wchar_t *message)
+{
+    ApiJsonToken tokens[ASB_MAX_VMS*12+32];
+    ApiJson json;
+    int active,covered,width,height;
+    if (!api_json_parse(&json,message,tokens,ARRAYSIZE(tokens)) ||
+        !api_json_bool(&json,api_json_field(&json,0,L"active"),&active)) return;
+    if (!active) {
+        exit_viewer_grid();
+        return;
+    }
+    if (!IsWindowVisible(g_hwnd_main)) return;
+    int panes=api_json_field(&json,0,L"panes");
+    if (panes<0 || tokens[panes].type!=API_JSON_ARRAY ||
+        !api_json_int(&json,api_json_field(&json,0,L"width"),&width) || width<=0 ||
+        !api_json_int(&json,api_json_field(&json,0,L"height"),&height) || height<=0 ||
+        !api_json_bool(&json,api_json_field(&json,0,L"covered"),&covered)) return;
+    BOOL moving=message==g_grid_status;
+    if (!moving) {
+        g_grid_active=TRUE;
+        if (!g_grid_status) fit_main_window();
+        free(g_grid_status);
+        g_grid_status=_wcsdup(message);
+    }
+    RECT client;
+    GetClientRect(g_hwnd_main,&client);
+    RECT panel={0};
+    BOOL hide=covered && !grid_screen_rect(&json,api_json_field(&json,0,L"panel"),width,height,&client,&panel);
+    wchar_t drag[ASB_VM_ID_TEXT_SIZE]={0};
+    if (!covered) api_json_string(&json,api_json_field(&json,0,L"dragVmId"),drag,ARRAYSIZE(drag));
+    for (int i=panes+1;i<tokens[panes].next;i=tokens[i].next) {
+        wchar_t id[ASB_VM_ID_TEXT_SIZE];
+        if (!api_json_string(&json,api_json_field(&json,i,L"vmId"),id,ARRAYSIZE(id))) continue;
+        VmInstance *vm=asb_find_vm_by_id(asb_vm_id_parse_w(id));
+        if (!vm || !vm->running || vm->is_template) continue;
+        VmDisplayGrid grid={0};
+        if (!hide && grid_screen_rect(&json,i,width,height,&client,&grid.frame)) {
+            grid.panel=panel;
+            grid.dragging=!wcscmp(id,drag);
+        }
+        int idx=asb_vm_index((AsbVm)vm);
+        if (idx<0 || idx>=ASB_MAX_VMS) continue;
+        if (!moving && !IsRectEmpty(&grid.frame) && (vm->agent_online || vm->idd_ready))
+            do_connect_idd(idx,&grid);
+        else if (g_idd_displays[idx] && g_display_vm_ids[idx]==vm->unique_id)
+            vm_display_idd_set_grid(g_idd_displays[idx],&grid);
+        if (!moving && !covered && g_grid_focus==vm->unique_id && !IsRectEmpty(&grid.frame) &&
+            vm_display_idd_is_open(g_idd_displays[idx])) {
+            vm_display_idd_focus(g_idd_displays[idx]);
+            g_grid_focus=0;
+        }
+    }
 }
 
 /* ---- System tray ---- */
@@ -861,13 +1123,12 @@ static void tray_remove(void) { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
 #define TRAY_SEP_COLOR      RGB(0x3e, 0x3e, 0x3e)  /* --ctrl-border */
 
 typedef struct {
-    wchar_t label[256];
-    BOOL    is_separator;
-    BOOL    is_header;    /* dim label used as a section heading */
-    BOOL    is_indented;  /* indent under a header */
+    wchar_t label[288];
+    BOOL is_separator;
 } TrayDrawItem;
 
-static TrayDrawItem g_tray_items[64];
+#define TRAY_GRID_DISPLAYS (TRAY_CMD_START_BASE - TRAY_CMD_GRID - 1)
+static TrayDrawItem g_tray_items[7 + TRAY_GRID_DISPLAYS + 4 * ASB_MAX_VMS];
 static int          g_tray_item_count;
 static HBRUSH       g_tray_bg_brush;
 
@@ -885,23 +1146,15 @@ static HFONT tray_get_font(void)
     return font;
 }
 
-static void tray_append(HMENU menu, UINT id, const wchar_t *label,
-                        BOOL is_separator, BOOL is_header, BOOL is_indented)
+static BOOL tray_append(HMENU menu, UINT_PTR id, const wchar_t *label, UINT flags)
 {
-    TrayDrawItem *it;
-    UINT flags;
-    if (g_tray_item_count >= 64) return;
-
-    it = &g_tray_items[g_tray_item_count];
-    ZeroMemory(it, sizeof(*it));
-    if (label) wcscpy_s(it->label, 256, label);
-    it->is_separator = is_separator;
-    it->is_header    = is_header;
-    it->is_indented  = is_indented;
-
-    flags = MF_OWNERDRAW | (is_separator ? MF_SEPARATOR : 0);
-    AppendMenuW(menu, flags, id, (LPCWSTR)(UINT_PTR)g_tray_item_count);
-    g_tray_item_count++;
+    if (g_tray_item_count >= (int)ARRAYSIZE(g_tray_items)) return FALSE;
+    TrayDrawItem *item = &g_tray_items[g_tray_item_count];
+    item->is_separator = (flags & MF_SEPARATOR) != 0;
+    if (label) wcscpy_s(item->label, ARRAYSIZE(item->label), label);
+    if (!AppendMenuW(menu, MF_OWNERDRAW | flags, id, (LPCWSTR)(UINT_PTR)g_tray_item_count)) return FALSE;
+    ++g_tray_item_count;
+    return TRUE;
 }
 
 static void tray_handle_measure(MEASUREITEMSTRUCT *mis)
@@ -927,8 +1180,8 @@ static void tray_handle_measure(MEASUREITEMSTRUCT *mis)
     SelectObject(hdc, old);
     ReleaseDC(NULL, hdc);
 
-    mis->itemHeight = sz.cy + (it->is_header ? 6 : 10);
-    mis->itemWidth  = sz.cx + (it->is_indented ? 40 : 28);
+    mis->itemHeight = sz.cy + 10;
+    mis->itemWidth  = sz.cx + 28;
 }
 
 static void tray_handle_draw(DRAWITEMSTRUCT *dis)
@@ -939,7 +1192,6 @@ static void tray_handle_draw(DRAWITEMSTRUCT *dis)
     COLORREF bg, fg;
     HBRUSH bg_brush;
     HFONT old_font;
-    int indent;
 
     if (!dis || dis->CtlType != ODT_MENU) return;
     if ((int)dis->itemData >= g_tray_item_count) return;
@@ -967,7 +1219,7 @@ static void tray_handle_draw(DRAWITEMSTRUCT *dis)
     grayed   = (dis->itemState & ODS_GRAYED) != 0;
 
     bg = selected ? TRAY_SEL_COLOR : TRAY_BG_COLOR;
-    fg = (grayed || it->is_header) ? TRAY_TEXT_DIM_COLOR : TRAY_TEXT_COLOR;
+    fg = grayed ? TRAY_TEXT_DIM_COLOR : TRAY_TEXT_COLOR;
 
     bg_brush = CreateSolidBrush(bg);
     FillRect(dis->hDC, &rc, bg_brush);
@@ -977,8 +1229,7 @@ static void tray_handle_draw(DRAWITEMSTRUCT *dis)
     SetTextColor(dis->hDC, fg);
     old_font = (HFONT)SelectObject(dis->hDC, tray_get_font());
 
-    indent = it->is_indented ? 28 : 14;
-    rc.left += indent;
+    rc.left += 14;
     rc.right -= 14;
     DrawTextW(dis->hDC, it->label, -1, &rc,
               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
@@ -1003,6 +1254,50 @@ static LRESULT CALLBACK tray_menu_hook_proc(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(NULL, code, wp, lp);
 }
 
+static BOOL confirm_transfer_shutdown(HWND hwnd, AsbVmId id)
+{
+    if (!asb_file_pending(id)) return TRUE;
+    TASKDIALOG_BUTTON buttons[]={{IDOK,L"Force Stop"},{IDCANCEL,L"Cancel"}};
+    TASKDIALOGCONFIG tdc={0};
+    tdc.cbSize=sizeof(tdc);
+    tdc.hwndParent=hwnd;
+    tdc.pszWindowTitle=L"App Sandbox";
+    tdc.pszMainIcon=TD_WARNING_ICON;
+    tdc.pszMainInstruction=L"File transfers are in progress";
+    tdc.pszContent=L"Force Stop will cancel active and queued file transfers. Are you sure you want to force stop this VM?";
+    tdc.cButtons=ARRAYSIZE(buttons);
+    tdc.pButtons=buttons;
+    tdc.nDefaultButton=IDCANCEL;
+    int button=0;
+    return SUCCEEDED(TaskDialogIndirect(&tdc,&button,NULL,NULL)) && button==IDOK;
+}
+
+typedef struct {
+    HMENU menu;
+    HMONITOR monitors[TRAY_GRID_DISPLAYS];
+    int count;
+} TrayGridMenu;
+
+static void tray_add_monitor(void *context, HMONITOR monitor, const MONITORINFOEXW *info, const wchar_t *name)
+{
+    TrayGridMenu *grid = context;
+    if (grid->count >= TRAY_GRID_DISPLAYS) return;
+    if (!grid->count) tray_append(grid->menu, 0, NULL, MF_SEPARATOR);
+    wchar_t label[128];
+    const wchar_t prefix[] = L"\\\\.\\DISPLAY";
+    if (!wcsncmp(info->szDevice, prefix, ARRAYSIZE(prefix) - 1)) {
+        const wchar_t *number = info->szDevice + ARRAYSIZE(prefix) - 1;
+        if (!wcscmp(name, info->szDevice))
+            swprintf_s(label, ARRAYSIZE(label), L"Full Screen on Display %ls", number);
+        else
+            swprintf_s(label, ARRAYSIZE(label), L"Full Screen on %ls (Display %ls)", name, number);
+    } else {
+        swprintf_s(label, ARRAYSIZE(label), L"Full Screen on %ls", name);
+    }
+    if (tray_append(grid->menu, TRAY_CMD_GRID + grid->count + 1, label, 0))
+        grid->monitors[grid->count++] = monitor;
+}
+
 static void tray_show_menu(HWND hwnd)
 {
     HMENU menu = CreatePopupMenu();
@@ -1011,6 +1306,7 @@ static void tray_show_menu(HWND hwnd)
     UINT64 vm_ids[ASB_MAX_VMS] = {0};
     HHOOK hook;
     MENUINFO mi;
+    if (!menu) return;
 
     if (!g_tray_bg_brush) g_tray_bg_brush = CreateSolidBrush(TRAY_BG_COLOR);
     ZeroMemory(&mi, sizeof(mi));
@@ -1021,21 +1317,49 @@ static void tray_show_menu(HWND hwnd)
 
     g_tray_item_count = 0;
 
-    tray_append(menu, TRAY_CMD_SHOW, L"Show App Sandbox", FALSE, FALSE, FALSE);
-    tray_append(menu, 0,             NULL,                TRUE,  FALSE, FALSE);
+    tray_append(menu, TRAY_CMD_SHOW, L"Show App Sandbox", 0);
+    TrayGridMenu grid = {0};
+    BOOL grid_ready = webview2_is_ready() && !g_pending_grid;
+    grid.menu = grid_ready ? CreatePopupMenu() : NULL;
+    if (grid.menu) {
+        SetMenuInfo(grid.menu, &mi);
+        tray_append(grid.menu, TRAY_CMD_GRID, L"Windowed", 0);
+        asb_enum_host_monitors(tray_add_monitor, &grid);
+        if (!tray_append(menu, (UINT_PTR)grid.menu, L"Launch Swarm Manager", MF_POPUP)) DestroyMenu(grid.menu);
+    } else {
+        tray_append(menu, TRAY_CMD_GRID, L"Launch Swarm Manager", grid_ready ? 0 : MF_GRAYED);
+    }
+    tray_append(menu, 0, NULL, MF_SEPARATOR);
 
     for (i = 0; i < count; i++) {
         VmInstance *v = asb_vm_instance(asb_vm_get(i));
-        if (!v || !v->running) continue;
+        if (!v) continue;
+        const wchar_t *state = v->building_vhdx ? L"Building" : v->starting ? L"Starting" :
+            !v->running ? L"Stopped" : v->shutdown_requested ? L"Shutting down" :
+            !v->install_complete ? L"Installing" : !v->agent_online ? L"Booting" : L"Running";
+        wchar_t label[288];
+        swprintf_s(label, ARRAYSIZE(label), L"%ls \u2014 %ls", v->name, state);
+        HMENU actions = CreatePopupMenu();
+        if (!actions) continue;
+        SetMenuInfo(actions, &mi);
         vm_ids[i] = v->unique_id;
-        tray_append(menu, 0, v->name, FALSE, TRUE, FALSE);
-        tray_append(menu, TRAY_CMD_CONNECT_BASE + i,  L"\U0001F4FA  Connect",    FALSE, FALSE, TRUE);
-        tray_append(menu, TRAY_CMD_SHUTDOWN_BASE + i, L"\u23FB  Shutdown",       FALSE, FALSE, TRUE);
-        tray_append(menu, TRAY_CMD_STOP_BASE + i,     L"\u2715  Force Stop",     FALSE, FALSE, TRUE);
-        tray_append(menu, 0, NULL, TRUE, FALSE, FALSE);
+        if (!v->running && !v->starting) {
+            tray_append(actions, TRAY_CMD_START_BASE + i, L"Start",
+                        v->building_vhdx || v->is_template || v->shutdown_requested ? MF_GRAYED : 0);
+        } else {
+            BOOL ready = v->running && !v->starting && !v->building_vhdx;
+            if (!v->is_template)
+                tray_append(actions, TRAY_CMD_CONNECT_BASE + i, L"Connect",
+                            ready && !v->shutdown_requested ? 0 : MF_GRAYED);
+            tray_append(actions, TRAY_CMD_SHUTDOWN_BASE + i, L"Shutdown",
+                        ready && !v->shutdown_requested ? 0 : MF_GRAYED);
+            tray_append(actions, TRAY_CMD_STOP_BASE + i, L"Force Stop", ready ? 0 : MF_GRAYED);
+        }
+        if (!tray_append(menu, (UINT_PTR)actions, label, MF_POPUP)) DestroyMenu(actions);
     }
-
-    tray_append(menu, TRAY_CMD_EXIT, L"Exit", FALSE, FALSE, FALSE);
+    if (!count) tray_append(menu, 0, L"No sandboxes", MF_GRAYED);
+    tray_append(menu, 0, NULL, MF_SEPARATOR);
+    tray_append(menu, TRAY_CMD_EXIT, L"Exit", 0);
 
     GetCursorPos(&pt);
     SetForegroundWindow(hwnd);
@@ -1046,9 +1370,19 @@ static void tray_show_menu(HWND hwnd)
     if (hook) UnhookWindowsHookEx(hook);
     DestroyMenu(menu);
 
-    if (cmd == TRAY_CMD_SHOW) {
-        ShowWindow(hwnd, SW_RESTORE);
+    if (cmd == TRAY_CMD_SHOW || (cmd >= TRAY_CMD_START_BASE && cmd < TRAY_CMD_CONNECT_BASE)) {
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        else if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
+        if (cmd == TRAY_CMD_SHOW) return;
+        int slot = cmd - TRAY_CMD_START_BASE;
+        VmInstance *vm = slot < count ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
+        if (!vm || vm->is_template || vm->running || vm->starting || vm->building_vhdx || vm->shutdown_requested) return;
+        wchar_t id[ASB_VM_ID_TEXT_SIZE];
+        asb_vm_id_format_w(vm->unique_id, id);
+        post_vm_menu_action(id, L"start");
+    } else if (cmd >= TRAY_CMD_GRID && cmd <= TRAY_CMD_GRID + grid.count) {
+        ui_show_grid(cmd == TRAY_CMD_GRID ? NULL : grid.monitors[cmd - TRAY_CMD_GRID - 1],0);
     } else if (cmd == TRAY_CMD_EXIT) {
         DestroyWindow(hwnd);
     } else if (cmd >= TRAY_CMD_STOP_BASE) {
@@ -1056,6 +1390,10 @@ static void tray_show_menu(HWND hwnd)
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
         int vi = vm ? asb_vm_index((AsbVm)vm) : -1;
         if (vi < 0) return;
+        if (!confirm_transfer_shutdown(hwnd,vm->unique_id)) return;
+        vm=asb_find_vm_by_id(vm_ids[slot]);
+        vi=vm?asb_vm_index((AsbVm)vm):-1;
+        if (vi<0) return;
         reconcile_displays();
         safe_destroy_rdp(vi);
         safe_destroy_idd(vi);
@@ -1070,7 +1408,7 @@ static void tray_show_menu(HWND hwnd)
     } else if (cmd >= TRAY_CMD_CONNECT_BASE) {
         int slot = cmd - TRAY_CMD_CONNECT_BASE;
         VmInstance *vm = slot < ASB_MAX_VMS ? asb_find_vm_by_id(vm_ids[slot]) : NULL;
-        if (vm) do_connect_vm(asb_vm_index((AsbVm)vm));
+        if (vm && !vm->shutdown_requested) do_connect_vm(asb_vm_index((AsbVm)vm));
     }
 }
 
@@ -1101,18 +1439,6 @@ static DWORD WINAPI enable_feature_thread(LPVOID param)
 
 /* ---- WebView2 message dispatch ---- */
 
-static BOOL json_vm_index(const wchar_t *json, int *idx)
-{
-    wchar_t id[ASB_TEMPLATE_ID_TEXT_SIZE];
-    BOOL template_resource=json_has_key(json,L"templateId");
-    if (template_resource && json_has_key(json,L"vmId")) return FALSE;
-    if (!json_get_string(json,template_resource?L"templateId":L"vmId",id,ARRAYSIZE(id))) return FALSE;
-    VmInstance *instance=asb_find_vm_by_id(template_resource?asb_template_id_parse_w(id):asb_vm_id_parse_w(id));
-    if (!instance || !!instance->is_template!=!!template_resource) return FALSE;
-    *idx = asb_vm_index((AsbVm)instance);
-    return *idx >= 0;
-}
-
 static void handle_webview2_message(const wchar_t *json)
 {
     wchar_t action[64] = { 0 };
@@ -1123,7 +1449,7 @@ static void handle_webview2_message(const wchar_t *json)
     if (wcscmp(action, L"uiReady") == 0) {
         /* JS has loaded and registered its message listener; deliver any
          * messages queued before WebView2 was ready (e.g. early ui_log lines). */
-        webview2_flush_queue();
+        webview2_mark_ready();
         if (!prereq_check_all()) {
             webview2_post(L"{\"type\":\"prereqRequired\"}");
             return;
@@ -1133,6 +1459,16 @@ static void handle_webview2_message(const wchar_t *json)
         if (!asb_api_start(g_hInstance, g_hwnd_main))
             ui_show_alert(L"The local API could not start. See headless.log for details.");
         send_full_state();
+    } else if (wcscmp(action,L"vmContextMenu")==0) {
+        if (!g_vm_menu) {
+            g_vm_menu=_wcsdup(json);
+            if (g_vm_menu && !PostMessageW(g_hwnd_main,WM_VM_MENU,0,0)) {
+                free(g_vm_menu);
+                g_vm_menu=NULL;
+            }
+        }
+    } else if (wcscmp(action, L"getAdapters") == 0) {
+        send_adapters();
     } else if (wcscmp(action, L"createVm") == 0) {
         if (!g_prereq_ok) {
             webview2_post(g_prereq_reboot_pending
@@ -1150,6 +1486,8 @@ static void handle_webview2_message(const wchar_t *json)
 
         json_get_string(json, L"name", name_buf, 256);
         json_get_string(json, L"osType", os_buf, 32);
+        const AsbApiGuestOs *guest=asb_api_guest_os(os_buf);
+        if (guest) wcscpy_s(os_buf,ARRAYSIZE(os_buf),guest->backend);
         json_get_string(json, L"imagePath", img_buf, MAX_PATH);
         json_get_string(json, L"templateName", tpl_buf, 256);
         if (!json_get_string(json, L"adminUser", user_buf, ARRAYSIZE(user_buf))) {
@@ -1175,7 +1513,12 @@ static void handle_webview2_message(const wchar_t *json)
             ui_show_alert(error);
             return;
         }
-        json_get_string(json, L"netAdapter", adapter_buf, 256);
+        if (json_has_key(json, L"netAdapter") &&
+            !json_get_string(json, L"netAdapter", adapter_buf, ARRAYSIZE(adapter_buf))) {
+            SecureZeroMemory(pass_buf, sizeof(pass_buf));
+            ui_show_alert(L"Adapter selection is invalid or too long.");
+            return;
+        }
         if (!json_get_string(json, L"gpuId", gpu_id, ARRAYSIZE(gpu_id)) &&
             json_has_key(json, L"gpuId")) {
             SecureZeroMemory(pass_buf, sizeof(pass_buf));
@@ -1256,6 +1599,16 @@ static void handle_webview2_message(const wchar_t *json)
     } else if (wcscmp(action, L"stopVm") == 0) {
         int idx;
         if (json_vm_index(json, &idx)) {
+            VmInstance *vm=asb_vm_instance(asb_vm_get(idx));
+            BOOL check_only=FALSE,confirmed=FALSE;
+            if (!vm) return;
+            json_get_bool(json,L"checkOnly",&check_only);
+            json_get_bool(json,L"fileTransfersConfirmed",&confirmed);
+            BOOL pending=asb_file_pending(vm->unique_id);
+            if (check_only || (pending && !confirmed)) {
+                send_force_stop_check(vm,pending);
+                return;
+            }
             safe_destroy_rdp(idx);
             safe_destroy_idd(idx);
             asb_vm_stop(asb_vm_get(idx));
@@ -1352,16 +1705,31 @@ static void handle_webview2_message(const wchar_t *json)
     } else if (wcscmp(action, L"editVm") == 0) {
         int idx;
         wchar_t field[64], value[256];
-        if (json_vm_index(json, &idx) && idx >= 0 && idx < asb_vm_count() &&
-            json_get_string(json, L"field", field, 64) &&
-            json_get_string(json, L"value", value, 256)) {
+        const wchar_t *error = L"VM configuration could not be updated.";
+        if (!json_has_key(json, L"templateId") &&
+            json_vm_index(json, &idx) && idx >= 0 && idx < asb_vm_count() &&
+            json_get_string(json, L"field", field, ARRAYSIZE(field))) {
+            BOOL disk_edit = wcscmp(field, L"hddGb") == 0;
             AsbVm vm = asb_vm_get(idx);
             if (asb_vm_is_running(vm) || asb_vm_is_building(vm)) {
-                ui_show_alert(L"VM settings can only be changed when the VM is stopped and its disk build has finished.");
-            } else {
+                error = L"VM settings can only be changed when the VM is stopped and its disk build has finished.";
+            } else if (disk_edit || json_get_string(json, L"value", value, ARRAYSIZE(value))) {
                 HRESULT hr = E_INVALIDARG;
-                const wchar_t *error = NULL;
-                if (wcscmp(field, L"name") == 0) hr = asb_vm_set_name(vm, value);
+                error = NULL;
+                if (disk_edit) {
+                    int hdd_gb;
+                    if (api_json_get_int(json, L"value", &hdd_gb))
+                        hr = asb_vm_set_disk_size(vm, (DWORD)hdd_gb);
+                    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+                        error = L"Disk growth requires a completed VM without snapshots or branches.";
+                    else if (hr == HRESULT_FROM_WIN32(ERROR_NOT_CAPABLE))
+                        error = L"" ASB_DISK_GROW_AGENT_ERROR;
+                    else if (hr == E_INVALIDARG)
+                        error = L"Enter a whole number no smaller than the current disk size.";
+                    else if (hr == E_ACCESSDENIED)
+                        error = L"Stop the VM before changing its disk size.";
+                }
+                else if (wcscmp(field, L"name") == 0) hr = asb_vm_set_name(vm, value);
                 else if (wcscmp(field, L"ramMb") == 0) hr = asb_vm_set_ram(vm, (DWORD)_wtoi(value));
                 else if (wcscmp(field, L"cpuCores") == 0) hr = asb_vm_set_cpu(vm, (DWORD)_wtoi(value));
                 else if (wcscmp(field, L"gpuMode") == 0) {
@@ -1374,19 +1742,21 @@ static void handle_webview2_message(const wchar_t *json)
                         error = asb_validate_gpu_selection(mode, gpu_id);
                     if (!error) hr = asb_vm_set_gpu_selection(vm, mode, gpu_id);
                 }
-                else if (wcscmp(field, L"networkMode") == 0) hr = asb_vm_set_network(vm, _wtoi(value));
-                else if (wcscmp(field, L"hddGb") == 0) {
-                    hr = asb_vm_set_disk(vm, (DWORD)_wtoi(value));
-                    if (FAILED(hr)) error = L"The virtual disk could not be grown. Disk size can only be increased, templates cannot be resized; see the log for details.";
+                else if (wcscmp(field, L"networkMode") == 0) {
+                    wchar_t adapter[256];
+                    BOOL has_adapter = json_has_key(json, L"netAdapter");
+                    if (has_adapter && !json_get_string(json, L"netAdapter", adapter, ARRAYSIZE(adapter)))
+                        error = L"The selected network adapter or switch is invalid.";
+                    else {
+                        hr = asb_vm_set_network_selection(vm, _wtoi(value), has_adapter ? adapter : NULL);
+                        if (FAILED(hr)) error = L"Could not select the network adapter or switch.";
+                    }
                 }
-                if (FAILED(hr)) ui_show_alert(error ? error : L"VM configuration could not be updated.");
-                else asb_save();
+                if (FAILED(hr) && !error) error = L"VM configuration could not be updated.";
             }
-        } else {
-            ui_show_alert(L"VM configuration could not be updated.");
         }
         send_vm_list();
-    } else if (wcscmp(action, L"selectVm") == 0) {
+        send_vm_edit_result(json, error);
     } else if (wcscmp(action, L"getDiskSpace") == 0) {
         wchar_t *copy = _wcsdup(json);
         HANDLE thread = copy ? CreateThread(NULL, 0, disk_space_thread, copy, 0, NULL) : NULL;
@@ -1479,36 +1849,6 @@ static void handle_webview2_message(const wchar_t *json)
         prereq_reboot();
     } else if (wcscmp(action, L"getState") == 0) {
         send_full_state();
-    } else if (wcscmp(action, L"getViewerSettings") == 0) {
-        send_viewer_settings();
-    } else if (wcscmp(action, L"setViewerSettings") == 0) {
-        VmDisplayIddSettings settings;
-        vm_display_idd_get_settings(&settings);
-        json_get_int(json, L"windowMode", &settings.window_mode);
-        json_get_bool(json, L"rememberPlacement", &settings.remember_placement);
-        vm_display_idd_set_settings(&settings);
-    } else if (wcscmp(action, L"setMinSize") == 0) {
-        int cw = 0, ch = 0;
-        json_get_int(json, L"width", &cw);
-        json_get_int(json, L"height", &ch);
-        if (cw > 0 && ch > 0) {
-            RECT rc = { 0, 0, cw, ch };
-            RECT wr;
-            AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
-            g_min_width = rc.right - rc.left;
-            g_min_height = rc.bottom - rc.top;
-            GetWindowRect(g_hwnd_main, &wr);
-            {
-                int cur_w = wr.right - wr.left;
-                int cur_h = wr.bottom - wr.top;
-                if (cur_w < g_min_width || cur_h < g_min_height) {
-                    SetWindowPos(g_hwnd_main, NULL, 0, 0,
-                        cur_w < g_min_width ? g_min_width : cur_w,
-                        cur_h < g_min_height ? g_min_height : cur_h,
-                        SWP_NOMOVE | SWP_NOZORDER);
-                }
-            }
-        }
     }
 }
 
@@ -1543,15 +1883,83 @@ static void ui_core_event(const CoreVmEvent *event, void *context)
 
 static void on_webview2_message(const wchar_t *json)
 {
-    if (g_command_depth || asb_api_busy()) {
-        ui_show_alert(L"Another VM operation is in progress. Please try again when it finishes.");
+    wchar_t action[64]={0};
+    BOOL viewer_grid = json_get_string(json,L"action",action,ARRAYSIZE(action)) && !wcscmp(action,L"viewerGrid");
+    if (!wcscmp(action,L"gridMonitors")) {
+        char *entries=asb_host_monitor_entries();
+        ApiJsonBuffer response={0};
+        api_json_text(&response,"{\"type\":\"gridMonitors\",\"monitors\":[");
+        api_json_text(&response,entries ? entries : "");
+        api_json_text(&response,"]}");
+        free(entries);
+        char *text=api_json_finish(&response);
+        wchar_t *message=text ? api_json_wide(text) : NULL;
+        if (message) webview2_post(message);
+        free(message);
+        free(text);
+        return;
+    }
+    /* Fork: viewer preferences touch no VM, so they work while a VM operation is in progress. */
+    if (!wcscmp(action, L"getViewerSettings")) {
+        send_viewer_settings();
+        return;
+    }
+    if (!wcscmp(action, L"setViewerSettings")) {
+        VmDisplayIddSettings settings;
+        vm_display_idd_get_settings(&settings);
+        json_get_int(json, L"windowMode", &settings.window_mode);
+        json_get_bool(json, L"rememberPlacement", &settings.remember_placement);
+        vm_display_idd_set_settings(&settings);
+        return;
+    }
+    if (!wcscmp(action, L"setMinSize")) {
+        int height;
+        if (json_get_int(json, L"rowsHeight", &height) && height > 0 && height < 16384) {
+            int maximum = 0;
+            json_get_int(json, L"maxRowsHeight", &maximum);
+            g_max_rows_height = maximum > height && maximum < 16384 ? maximum : 0;
+            g_rows_height = height;
+            if (!g_grid_active) fit_main_window();
+        } else if (json_get_int(json, L"dialogHeight", &height) && height >= 0 && height < 16384) {
+            g_dialog_height = height;
+            fit_main_window();
+            if (!height) g_before_dialog_height = 0;
+        }
+        return;
+    }
+    if (viewer_grid) {
+        free(g_pending_grid);
+        g_pending_grid=NULL;
+        if (g_command_depth || asb_api_busy()) {
+            g_pending_grid=_wcsdup(json);
+            SetTimer(g_hwnd_main,IDT_VIEWER_GRID,50,NULL);
+            return;
+        }
+    }
+    BOOL initial_ready = !webview2_is_ready() && !wcscmp(action, L"uiReady");
+    if (!initial_ready && (g_command_depth || asb_api_busy())) {
+        const wchar_t *error = L"Another VM operation is in progress. Please try again when it finishes.";
+        if (wcscmp(action, L"editVm") == 0)
+            send_vm_edit_result(json, error);
+        else
+            ui_show_alert(error);
         return;
     }
     ++g_command_depth;
     reconcile_displays();
-    handle_webview2_message(json);
+    if (viewer_grid) update_viewer_grid(json);
+    else if (!wcscmp(action,L"gridLaunch")) {
+        wchar_t id[CCHDEVICENAME];
+        HMONITOR target=NULL;
+        if (api_json_has_key(json,L"monitorId") &&
+            (!api_json_get_string(json,L"monitorId",id,ARRAYSIZE(id)) || !(target=asb_find_host_monitor(id))))
+            ui_show_alert(L"Display unavailable. Reopen Swarm Manager to refresh the list.");
+        else if (!ui_show_grid(target,0)) ui_show_alert(L"Cannot open Swarm Manager during a window transition.");
+    } else if (!wcscmp(action,L"gridFullscreen")) {
+        if (g_grid_active) set_grid_fullscreen(g_grid_fullscreen ? NULL : MonitorFromWindow(g_hwnd_main,MONITOR_DEFAULTTONEAREST));
+    } else handle_webview2_message(json);
     --g_command_depth;
-    ui_refresh_from_core();
+    if (!viewer_grid || !g_grid_active) ui_refresh_from_core();
 }
 
 /* ---- Window creation ---- */
@@ -1571,7 +1979,7 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc   = main_wnd_proc;
     wc.hInstance     = hInstance;
     wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
@@ -1604,7 +2012,41 @@ HWND ui_create_main_window(HINSTANCE hInstance, int nCmdShow)
 
 static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (webview2_handle_input(hwnd,msg,wp,lp))
+        return msg==WM_SETCURSOR || msg==WM_XBUTTONDOWN || msg==WM_XBUTTONUP || msg==WM_XBUTTONDBLCLK;
     switch (msg) {
+    case WM_TIMER:
+        if (wp!=IDT_VIEWER_GRID) break;
+        if (g_command_depth || asb_api_busy()) return 0;
+        KillTimer(hwnd,IDT_VIEWER_GRID);
+        if (g_pending_grid) {
+            wchar_t *pending=g_pending_grid;
+            g_pending_grid=NULL;
+            on_webview2_message(pending);
+            free(pending);
+        }
+        return 0;
+
+    case WM_VM_MENU:
+        if (g_vm_menu) {
+            wchar_t *menu=g_vm_menu;
+            g_vm_menu=NULL;
+            show_vm_menu(hwnd,menu);
+            free(menu);
+        }
+        return 0;
+
+    case WM_EXIT_VIEWER_GRID:
+        if (g_grid_active) webview2_post(L"{\"type\":\"gridClose\"}");
+        return 0;
+
+    case WM_MOVE:
+        if (g_grid_status && !IsIconic(hwnd)) update_viewer_grid(g_grid_status);
+        break;
+
+    case WM_DISPLAYCHANGE:
+        if (g_grid_fullscreen) ui_fit_fullscreen(hwnd,MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST));
+        break;
 
     case WM_CREATE:
         hcs_set_monitor_hwnd(hwnd);
@@ -1618,8 +2060,43 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         tray_add(hwnd);
         return 0;
 
+    case WM_ENTERSIZEMOVE:
+        g_sizing = TRUE;
+        break;
+
+    case WM_SIZING:
+        if (!g_grid_active && !g_dialog_height && g_rows_height && !g_max_rows_height) {
+            RECT frame, *next = (RECT *)lp;
+            if (!GetWindowRect(hwnd, &frame)) break;
+            next->top = frame.top;
+            next->bottom = frame.bottom;
+            return TRUE;
+        }
+        break;
+
+    case WM_EXITSIZEMOVE:
+        g_sizing = FALSE;
+        if ((g_grid_active || g_max_rows_height) && !g_grid_fullscreen && !g_dialog_height && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+            RECT client;
+            GetClientRect(hwnd, &client);
+            int dpi = GetDpiForWindow(hwnd);
+            if (g_grid_active) {
+                g_grid_size.cx = MulDiv(client.right, 96, dpi);
+                g_grid_size.cy = MulDiv(client.bottom, 96, dpi);
+            } else {
+                g_user_rows_height = MulDiv(client.bottom, 96, dpi);
+            }
+        }
+        fit_main_window();
+        break;
+
     case WM_SIZE:
         webview2_resize(hwnd);
+        if (wp == SIZE_MINIMIZED || wp == SIZE_MAXIMIZED) g_restore_size = TRUE;
+        else if (wp == SIZE_RESTORED && g_restore_size) {
+            g_restore_size = FALSE;
+            fit_main_window();
+        }
         return 0;
 
     case WM_MEASUREITEM:
@@ -1639,8 +2116,17 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_GETMINMAXINFO:
     {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
-        if (g_min_width > 0)  mmi->ptMinTrackSize.x = g_min_width;
-        if (g_min_height > 0) mmi->ptMinTrackSize.y = g_min_height;
+        UINT dpi = GetDpiForWindow(hwnd);
+        BOOL resizable_list = !g_grid_active && !g_dialog_height && g_max_rows_height;
+        int min_height = g_grid_active ? 460 : resizable_list ? 240 : 80;
+        RECT rc = {0, 0, MulDiv(640, dpi, 96), MulDiv(min_height, dpi, 96)};
+        AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+        mmi->ptMinTrackSize.x = rc.right - rc.left;
+        mmi->ptMinTrackSize.y = rc.bottom - rc.top;
+        if (resizable_list) {
+            int border = rc.bottom - rc.top - MulDiv(min_height, dpi, 96);
+            mmi->ptMaxTrackSize.y = min(mmi->ptMaxTrackSize.y, MulDiv(g_max_rows_height, dpi, 96) + border);
+        }
         return 0;
     }
 
@@ -1663,16 +2149,16 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         reconcile_displays();
         VmInstance *inst = asb_find_vm_by_id((UINT64)lp);
-        if (inst && inst->running && inst->agent_online && !inst->display_suppressed && !inst->shutdown_requested) {
+        if (!g_grid_active && inst && inst->running && inst->agent_online && !inst->display_suppressed && !inst->shutdown_requested) {
             int i, count = asb_vm_count();
             for (i = 0; i < count; i++) {
                 if (asb_vm_instance(asb_vm_get(i)) != inst) continue;
                 if (g_displays[i] && vm_display_is_open(g_displays[i])) {
                     ui_log(L"Agent online - switching \"%s\" from RDP to IDD.", inst->name);
                     safe_destroy_rdp(i);
-                    do_connect_idd(i);
+                    do_connect_idd(i, NULL);
                 } else if (!g_idd_displays[i] && !inst->shutdown_requested) {
-                    do_connect_idd(i);
+                    do_connect_idd(i, NULL);
                 }
                 break;
             }
@@ -1688,13 +2174,15 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
            fresh; returns NULL if the VM was deleted between PostMessage
            and our processing. */
         VmInstance *inst = asb_find_vm_by_id((UINT64)lp);
-        if (inst && inst->running && !inst->install_complete && !inst->shutdown_requested && !inst->display_suppressed) {
+        if (inst && inst->running && !inst->install_complete && !inst->shutdown_requested &&
+            (g_grid_active || !inst->display_suppressed)) {
             int i, count = asb_vm_count();
             for (i = 0; i < count; i++) {
                 if (asb_vm_instance(asb_vm_get(i)) != inst) continue;
                 if (!g_idd_displays[i]) {
+                    VmDisplayGrid hidden = {0};
                     ui_log(L"VDD ready - opening IDD display for \"%s\".", inst->name);
-                    do_connect_idd(i);
+                    do_connect_idd(i, g_grid_active ? &hidden : NULL);
                 }
                 break;
             }
@@ -1713,7 +2201,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (g_displays[i] && vm_display_is_open(g_displays[i])) {
                     ui_log(L"Hyper-V Video disabled - switching to IDD.");
                     safe_destroy_rdp(i);
-                    do_connect_idd(i);
+                    if (!g_grid_active) do_connect_idd(i, NULL);
                 }
                 break;
             }
@@ -1877,7 +2365,12 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     asb_save();
                 }
             }
+            KillTimer(hwnd,IDT_VIEWER_GRID);
+            free(g_pending_grid);
+            g_pending_grid=NULL;
+            exit_viewer_grid();
             ShowWindow(hwnd, SW_HIDE);
+            webview2_post(L"{\"type\":\"gridClosed\"}");
             return 0;
         }
         DestroyWindow(hwnd);
@@ -1887,6 +2380,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
     {
         int i;
+        free(g_pending_grid);
+        g_pending_grid=NULL;
+        free(g_grid_status);
+        g_grid_status=NULL;
+        free(g_vm_menu);
+        g_vm_menu=NULL;
+        asb_file_forget(0);
         asb_api_stop();
         asb_events_unsubscribe(g_core_subscription);
         g_core_subscription = 0;

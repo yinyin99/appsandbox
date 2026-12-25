@@ -2,6 +2,7 @@
 #import <Virtualization/Virtualization.h>
 #import "asb_ivshmem_transport.h"
 #include "headless_vm.h"
+#include "../../tools/transport/asb_socket_io.h"
 #include <sys/socket.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -41,8 +42,6 @@ int asb_mac_channel_connect(const AsbMacHeadlessTarget *target,unsigned channel,
     @autoreleasepool {
         AsbChannelContext *context=(__bridge AsbChannelContext *)target->channel;
         if (!context || [NSThread isMainThread]) return -1;
-        if (channel==3 && !strcasecmp(target->os_type,"macOS"))
-            return asb_mac_native_input_connect(target);
         int fd=-1;
         if (context.memory) fd=[context.memory connectChannel:(int)channel timeoutMs:(int)timeout];
         else if (context.device) {
@@ -74,34 +73,36 @@ int asb_mac_channel_connect(const AsbMacHeadlessTarget *target,unsigned channel,
     }
 }
 
-static uint32_t transfer(int fd,void *data,size_t size,int sending)
+uint32_t asb_mac_channel_transfer(int fd,void *data,size_t size,int sending,int (*cancelled)(void *),void *context)
 {
-    unsigned char *bytes=data;uint64_t deadline=asb_mac_milliseconds()+12000;
+    unsigned char *bytes=data;uint64_t deadline=asb_mac_milliseconds()+(cancelled?120000:12000);
     while (size) {
+        if (cancelled && cancelled(context)) return ASB_CANCELLED;
         uint64_t now=asb_mac_milliseconds();if (now>=deadline) return ASB_TIMEOUT;
-        struct pollfd pending={fd,sending?POLLOUT:POLLIN,0};
-        int ready=poll(&pending,1,(int)(deadline-now));
-        if (ready<0 && errno==EINTR) continue;
-        if (ready<=0) return ready?ASB_PIPE:ASB_TIMEOUT;
-        ssize_t count=sending?send(fd,bytes,size,0):recv(fd,bytes,size,0);
-        if (count<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK)) continue;
-        if (count<=0) return ASB_PIPE;
+        ssize_t count=asb_socket_io(fd,-1,bytes,size,sending,(unsigned)(deadline-now),cancelled,context);
+        if (count<0) return errno==ECANCELED?ASB_CANCELLED:errno==ETIMEDOUT?ASB_TIMEOUT:ASB_PIPE;
+        if (!count) return ASB_PIPE;
         bytes+=count;size-=(size_t)count;
+        if (cancelled) deadline=asb_mac_milliseconds()+120000;
     }
     return 0;
 }
 
-uint32_t asb_mac_channel_read(int fd,void *data,size_t size) { return transfer(fd,data,size,0); }
-uint32_t asb_mac_channel_write(int fd,const void *data,size_t size) { return transfer(fd,(void *)data,size,1); }
+uint32_t asb_mac_channel_read(int fd,void *data,size_t size) { return asb_mac_channel_transfer(fd,data,size,0,NULL,NULL); }
+uint32_t asb_mac_channel_write(int fd,const void *data,size_t size) { return asb_mac_channel_transfer(fd,(void *)data,size,1,NULL,NULL); }
 
-int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *keyboardVersion,int *mouseVersion) {
+int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *keyboardVersion,int *mouseVersion,int *padVersion) {
     InputPacket queries[] = {
-        { INPUT_MAGIC, INPUT_KEYBOARD_QUERY, INPUT_KEYBOARD_VERSION, arc4random() | 1u, 0 },
+        { INPUT_MAGIC, INPUT_PAD_QUERY, INPUT_PAD_VERSION, arc4random() | 1u, 0 },
+        { INPUT_MAGIC, INPUT_KEYBOARD_QUERY, INPUT_KEYBOARD_UNICODE_VERSION, arc4random() | 1u, 0 },
         { INPUT_MAGIC, INPUT_MOUSE_QUERY, INPUT_MOUSE_NORMALIZED_VERSION, arc4random() | 1u, 0 }
     };
     uint8_t received[sizeof(uint32_t) + sizeof(InputPacket)];
     size_t sent = 0, count = 0;
+    size_t length = sizeof(queries) - (padVersion ? 0 : sizeof(InputPacket));
+    const uint8_t *data = (const uint8_t *)&queries[padVersion ? 0 : 1];
     BOOL greeted = NO, keyboardReplied = NO, mouseReplied = NO;
+    if (padVersion) *padVersion = 0;
     *keyboardVersion = 1;
     *mouseVersion = 0;
     struct timespec start, now;
@@ -113,12 +114,12 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
         if (left <= 0) break;
         fd_set reads, writes;
         FD_ZERO(&reads); FD_SET(fd, &reads);
-        FD_ZERO(&writes); if (sent < sizeof(queries)) FD_SET(fd, &writes);
+        FD_ZERO(&writes); if (sent < length) FD_SET(fd, &writes);
         struct timeval timeout = { 0, (suseconds_t)(left < 50000 ? left : 50000) };
         int ready = select(fd + 1, &reads, &writes, NULL, &timeout);
         if (ready < 0) { if (errno == EINTR) continue; return 0; }
         if (FD_ISSET(fd, &writes)) {
-            ssize_t n = send(fd, (uint8_t *)queries + sent, sizeof(queries) - sent, MSG_DONTWAIT);
+            ssize_t n = send(fd, data + sent, length - sent, MSG_DONTWAIT);
             if (n > 0) sent += (size_t)n;
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) return 0;
         }
@@ -133,7 +134,7 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
             if (!greeted && count >= sizeof(uint32_t)) {
                 uint32_t magic;
                 memcpy(&magic, received, sizeof(magic));
-                if (magic != INPUT_READY_MAGIC) return sent == sizeof(queries);
+                if (magic != INPUT_READY_MAGIC) return sent == length;
                 greeted = YES;
                 count -= sizeof(magic);
                 memmove(received, received + sizeof(magic), count);
@@ -144,10 +145,12 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
                 count -= sizeof(reply);
                 memmove(received, received + sizeof(reply), count);
                 if (reply.magic == INPUT_MAGIC && reply.param3 == 0) {
-                    if (reply.type == INPUT_KEYBOARD_REPLY && reply.param2 == queries[0].param2) {
-                        *keyboardVersion = reply.param1 == INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1;
+                    if (padVersion && reply.type == INPUT_PAD_REPLY && reply.param2 == queries[0].param2) {
+                        if (reply.param1 == INPUT_PAD_VERSION) *padVersion = INPUT_PAD_VERSION;
+                    } else if (reply.type == INPUT_KEYBOARD_REPLY && reply.param2 == queries[1].param2) {
+                        *keyboardVersion = reply.param1 >= INPUT_KEYBOARD_VERSION && reply.param1 <= INPUT_KEYBOARD_UNICODE_VERSION ? (int)reply.param1 : 1;
                         keyboardReplied = YES;
-                    } else if (reply.type == INPUT_MOUSE_REPLY && reply.param2 == queries[1].param2) {
+                    } else if (reply.type == INPUT_MOUSE_REPLY && reply.param2 == queries[2].param2) {
                         *mouseVersion = reply.param1 >= INPUT_MOUSE_VERSION &&
                             reply.param1 <= INPUT_MOUSE_NORMALIZED_VERSION ? (int)reply.param1 : 0;
                         mouseReplied = YES;
@@ -155,9 +158,9 @@ int asb_mac_input_versions(int fd,int (*cancelled)(void *),void *context,int *ke
                 }
             }
         }
-        if (sent == sizeof(queries) && keyboardReplied && mouseReplied)
+        if (sent == length && keyboardReplied && mouseReplied)
             return *mouseVersion >= INPUT_MOUSE_VERSION && count ? 0 : 1;
     }
     if (*mouseVersion >= INPUT_MOUSE_VERSION && count) return 0;
-    return sent && sent < sizeof(queries) ? 0 : 1;
+    return sent && sent < length ? 0 : 1;
 }

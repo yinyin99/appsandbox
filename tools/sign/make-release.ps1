@@ -230,11 +230,49 @@ function Test-OurEvSigned([string]$path, [string]$thumb) {
     return ($null -ne $sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint -eq $thumb)
 }
 
+function Get-PeMachine([string]$path) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($path))
+    try {
+        $stream = $reader.BaseStream
+        if ($stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5a4d) { throw "Not a PE binary: $path" }
+        $stream.Position = 60
+        $offset = $reader.ReadUInt32()
+        if ($offset -gt $stream.Length - 6) { throw "Invalid PE header: $path" }
+        $stream.Position = $offset
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "Invalid PE signature: $path" }
+        return $reader.ReadUInt16()
+    } finally {
+        $reader.Dispose()
+    }
+}
+
 # True if a driver folder holds a Microsoft-signed catalog AT the given version (both must match).
-function Test-DriverSigned([string]$dir, [string]$name, [string]$wantVer) {
+function Test-DriverSigned([string]$dir, $driver, [string]$wantVer) {
+    $name = $driver.cabFolder
     $cat = Join-Path $dir "$name.cat"
     $inf = Join-Path $dir "$name.inf"
-    return ((Test-MsSignedCat $cat) -and ((Get-InfVersion $inf) -eq $wantVer))
+    if (!(Test-MsSignedCat $cat) -or (Get-InfVersion $inf) -ne $wantVer) { return $false }
+    if ($name -eq 'AppSandboxPad' -and
+        (Get-Item -LiteralPath (Join-Path $dir "$name.sys") -ErrorAction SilentlyContinue).VersionInfo.FileDescription -ne $padIdentity) { return $false }
+    foreach ($leaf in $driver.required) {
+        $path = Join-Path $dir $leaf
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
+        if ($path -eq $cat) { continue }
+        & $signtool verify /q /kp /c $cat $path *> $null
+        if ($LASTEXITCODE -ne 0) { return $false }
+    }
+    return $true
+}
+
+function Get-SignedDriverSources([string]$dir, $drivers, [string]$version) {
+    $sources = @{}
+    foreach ($driver in $drivers) {
+        $name = $driver.cabFolder
+        $inf = Get-ChildItem (Join-Path $dir $name) -Recurse -Filter "$name.inf" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$inf -or !(Test-DriverSigned $inf.DirectoryName $driver $version)) { return $null }
+        $sources[$name] = $inf.DirectoryName
+    }
+    return $sources
 }
 
 # Resolve the version from Directory.Build.props (single source). $asb.Full (X.X.X.X) gates the
@@ -272,7 +310,55 @@ if (-not $ev) {
     return
 }
 Write-Host ("EV YubiKey present: {0} [{1}]" -f $ev.Subject, $ev.Thumbprint)
+$padDriver = Join-Path $bin 'drivers\AppSandboxPad.sys'
+$padIdentity = (Get-Item -LiteralPath $padDriver).VersionInfo.FileDescription
+if ($padIdentity -notlike 'App Sandbox Virtual Gamepad (VID * PID *)') {
+    throw 'Rebuild AppSandboxPad to include the virtual gamepad identity before signing.'
+}
 $signtool = Find-SignTool
+
+$gpuDriverFiles = @('asb_umd12.dll', 'asb_video_decoder.dll', 'asb-dxcompiler-arm64.dll', 'asb-dxcompiler-x64.dll')
+$gpuLayerFiles = @(
+    'appsandbox-mesa-opengl32.dll', 'gallium_wgl.dll', 'opengl32.dll', 'z-1.dll',
+    'dxil.dll', 'vulkan_dzn.dll', 'dzn_icd.json', 'opengl32-mesa-arm64x.dll',
+    'appsandbox-mesa-opengl32-x64.dll', 'gallium_wgl_x64.dll',
+    'appsandbox-mesa-dxil-x64.dll', 'vulkan_dzn-x64.dll', 'dzn_icd-x64.json'
+)
+$gpuResources = @($gpuDriverFiles | ForEach-Object { "gpu/$_" }) +
+                @($gpuLayerFiles | ForEach-Object { "win-mesa-gl/$_" })
+$unchangedMicrosoft = @{}
+$mesaMicrosoft = @('dxil.dll')
+if ($Platform -eq 'ARM64') { $mesaMicrosoft += 'appsandbox-mesa-dxil-x64.dll' }
+foreach ($name in $mesaMicrosoft) {
+    $path = Join-Path $bin "resources\win-mesa-gl\$name"
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Microsoft DXIL runtime: $name" }
+    $sig = Get-AuthenticodeSignature -LiteralPath $path
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+        throw "The DXIL runtime is not signed by Microsoft: $path"
+    }
+    $unchangedMicrosoft[$path] = (Get-FileHash -LiteralPath $path).Hash
+}
+if ($Platform -eq 'ARM64') {
+    $resources = Join-Path $bin 'resources'
+    foreach ($file in $gpuResources) {
+        if (!(Test-Path -LiteralPath (Join-Path $resources $file) -PathType Leaf)) {
+            throw "Missing ARM64 GPU payload file: $file"
+        }
+    }
+    foreach ($arch in 'arm64', 'x64') {
+        $dxc = Join-Path $resources "gpu\asb-dxcompiler-$arch.dll"
+        $sig = Get-AuthenticodeSignature -LiteralPath $dxc
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+            throw "The $arch DXC runtime is not signed by Microsoft: $dxc"
+        }
+        $expectedMachine = if ($arch -eq 'arm64') { 0xaa64 } else { 0x8664 }
+        if ((Get-PeMachine $dxc) -ne $expectedMachine) { throw "Wrong DXC runtime architecture: $dxc" }
+        if ((Get-Item -LiteralPath $dxc).VersionInfo.ProductVersion -notmatch '^1\.10\.2605\.37( |$)') {
+            throw "Use the qualified Microsoft DXC runtime 1.10.2605.37 for $arch (AsbDxcBinRoot)."
+        }
+        $unchangedMicrosoft[$dxc] = (Get-FileHash -LiteralPath $dxc).Hash
+    }
+}
 
 # --------------------------------------- 3. EV-sign ALL binaries: app + drivers (1 PIN)
 # ONE signtool call over every PE we build - app .exe/.dll AND the driver .sys/.dll in
@@ -283,8 +369,10 @@ $signtool = Find-SignTool
 # WebView2Loader.dll and devcon.exe are Microsoft's binaries - never re-sign them with our cert.
 $msBinaries = @('WebView2Loader.dll', 'devcon.exe')
 $toSign = @(Get-ChildItem $bin -Recurse -Include *.exe, *.dll, *.sys | Where-Object {
-    ($_.Name -notin $msBinaries) -and
+    ($_.Name -notin $msBinaries) -and ($_.Name -ne 'gamepad-tester.exe') -and
+    (-not $unchangedMicrosoft.ContainsKey($_.FullName)) -and
     ($_.FullName -notmatch '\\(drivers-signed|_attest|_package)\\') -and
+    (-not $_.FullName.StartsWith("$bin\cuda\", [StringComparison]::OrdinalIgnoreCase)) -and
     (-not (Test-OurEvSigned $_.FullName $ev.Thumbprint))
 }) | ForEach-Object { $_.FullName }
 
@@ -309,40 +397,37 @@ if ($toSign.Count -gt 0) {
 
 $signedDir  = Join-Path $bin 'drivers-signed'
 $driversDir = Join-Path $bin 'drivers'
+$driverPackages = $cfg.drivers
+if (!$driverPackages) { throw "Missing driver configuration in $cfgPath." }
+$driverFiles = foreach ($driver in $driverPackages) {
+    foreach ($leaf in $driver.required) { Join-Path 'drivers' $leaf }
+}
 if (-not $SkipDrivers) {
-    $haveSigned = (Test-DriverSigned $driversDir 'AppSandboxVDD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxVAD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxSHM' $asb.Full)
-    if ($ForceDriverSign -or -not $haveSigned) {
-        # Reuse a prior MS-signed download only if it matches THIS version; otherwise submit.
-        $vddInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxVDD') -Recurse -Filter 'AppSandboxVDD.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-        $vadInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxVAD') -Recurse -Filter 'AppSandboxVAD.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-        $shmInf = Get-ChildItem (Join-Path $signedDir 'AppSandboxSHM') -Recurse -Filter 'AppSandboxSHM.inf' -ErrorAction SilentlyContinue | Select-Object -First 1
-        $reusable = (-not $ForceDriverSign) -and $vddInf -and $vadInf -and $shmInf -and `
-                    (Test-DriverSigned $vddInf.DirectoryName 'AppSandboxVDD' $asb.Full) -and `
-                    (Test-DriverSigned $vadInf.DirectoryName 'AppSandboxVAD' $asb.Full) -and `
-                    (Test-DriverSigned $shmInf.DirectoryName 'AppSandboxSHM' $asb.Full)
-        if ($reusable) {
+    $unsigned = @($driverPackages | Where-Object { !(Test-DriverSigned $driversDir $_ $asb.Full) })
+    if ($ForceDriverSign -or $unsigned.Count) {
+        $cached = if (!$ForceDriverSign) { Get-SignedDriverSources $signedDir $driverPackages $asb.Full }
+        if ($cached) {
             Write-Host "Reusing existing Microsoft-signed drivers (v$($asb.Full)) from drivers-signed - no resubmit."
         } else {
             Write-Host "Driver attestation signing (sign-drivers.ps1 -Platform $Platform) - Microsoft round-trip..."
             & (Join-Path $PSScriptRoot 'sign-drivers.ps1') -Platform $Platform
             if ($LASTEXITCODE -ne 0) { throw "Driver attestation failed." }
+            $cached = Get-SignedDriverSources $signedDir $driverPackages $asb.Full
+            if (!$cached) { throw "Missing or invalid Microsoft-signed driver package for v$($asb.Full)." }
         }
         # Deposit the MS-signed drivers into bin\Release\drivers (deposited .sys/.dll match the MS
         # catalog hash; the .cer + devcon.exe the provisioning also copies are left in place).
-        if (Test-Path $signedDir) {
-            Get-ChildItem $signedDir -Recurse -Include *.inf, *.cat, *.sys, *.dll | ForEach-Object {
-                Copy-Item $_.FullName (Join-Path $driversDir $_.Name) -Force
+        foreach ($driver in $driverPackages) {
+            $name = $driver.cabFolder
+            $source = $cached[$name]
+            foreach ($leaf in $driver.required) {
+                Copy-Item -LiteralPath (Join-Path $source $leaf) -Destination (Join-Path $driversDir $leaf) -Force
             }
-            Write-Host "Deposited Microsoft-signed drivers into $driversDir."
+            if (!(Test-DriverSigned $driversDir $driver $asb.Full)) {
+                throw "Invalid $name package in $driversDir after deposit."
+            }
         }
-        # Guard: confirm the deposited drivers are MS-signed AND this version before shipping.
-        if (-not ((Test-DriverSigned $driversDir 'AppSandboxVDD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxVAD' $asb.Full) -and `
-                  (Test-DriverSigned $driversDir 'AppSandboxSHM' $asb.Full))) {
-            throw "Drivers in $driversDir are not Microsoft-signed at v$($asb.Full) - aborting (sign-drivers may have failed)."
-        }
+        Write-Host "Deposited Microsoft-signed drivers into $driversDir."
     } else {
         Write-Host "Drivers in $driversDir already Microsoft-signed at v$($asb.Full) - skipping attestation."
     }
@@ -362,6 +447,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 # its direct deps; the guest binaries ship under resources\, the signed drivers under drivers\,
 # the web UI under web\.
 $rootBins = @('AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll')
+if ($Platform -eq 'x64') { $rootBins += 'appsandbox-cuda-updater.exe' }
 foreach ($b in $rootBins) {
     $src = Join-Path $bin $b
     if (-not (Test-Path $src)) { throw "Missing required root binary $b under $bin." }
@@ -373,9 +459,41 @@ foreach ($b in $rootBins) {
 foreach ($sub in @('resources', 'drivers', 'web')) {
     $srcSub = Join-Path $bin $sub
     if (-not (Test-Path $srcSub)) { throw "Missing required folder $sub under $bin." }
-    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer | Out-Null
+    $excludedDirs = @()
+    if ($sub -eq 'resources' -and $Platform -eq 'ARM64') {
+        $excludedDirs = @('/XD', (Join-Path $srcSub 'gpu'), (Join-Path $srcSub 'gpu-candidate'))
+    }
+    robocopy $srcSub (Join-Path $stage $sub) /E /XF *.pdb *.lib *.exp *.ilk *.iobj *.ipdb *.log *.cer gamepad-tester.exe @excludedDirs | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy $sub failed (exit $LASTEXITCODE)." }
     $global:LASTEXITCODE = 0   # robocopy 0..7 = success
+}
+
+if ($Platform -eq 'ARM64') {
+    $stageResources = Join-Path $stage 'resources'
+    $stageGpu = Join-Path $stageResources 'gpu'
+    New-Item -ItemType Directory -Path $stageGpu | Out-Null
+    foreach ($name in $gpuDriverFiles) {
+        Copy-Item -LiteralPath (Join-Path $resources "gpu\$name") -Destination $stageGpu
+    }
+    foreach ($name in 'asb_umd12.dll', 'asb_video_decoder.dll') {
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $stageGpu $name)
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $ev.Thumbprint) {
+            throw "The staged ARM64X GPU binary lacks a valid App Sandbox EV signature: $name"
+        }
+    }
+    foreach ($arch in 'arm64', 'x64') {
+        $name = "gpu/asb-dxcompiler-$arch.dll"
+        $hash = (Get-FileHash -LiteralPath (Join-Path $stageResources $name)).Hash
+        if ($hash -ne $unchangedMicrosoft[(Join-Path $resources "gpu\asb-dxcompiler-$arch.dll")]) {
+            throw "The Microsoft DXC runtime changed during staging: $name"
+        }
+    }
+    $hashes = [ordered]@{}
+    foreach ($file in $gpuResources) {
+        $hashes[$file] = (Get-FileHash -LiteralPath (Join-Path $stageResources $file)).Hash.ToLowerInvariant()
+    }
+    [IO.File]::WriteAllText((Join-Path $stageGpu 'sha256.json'), ($hashes | ConvertTo-Json -Compress) + "`n",
+                           [Text.UTF8Encoding]::new($false))
 }
 
 # Ship the headless-api SDK as a sibling folder at the zip root: the Python SDK +
@@ -396,20 +514,54 @@ foreach ($sub in @('examples', 'tests')) {
     $global:LASTEXITCODE = 0
 }
 
+$upgradeZip = Join-Path 'vm-upgrade' ("VM-Upgrade-{0}-win-{1}.zip" -f $asb.Short, $Platform.ToLower())
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'vm-upgrade') | Out-Null
+$upgradeTool = Join-Path $bin 'appsandbox-upgrade.exe'
+$upgradeFiles = @(
+    'resources\appsandbox-agent.exe', 'resources\appsandbox-input.exe',
+    'resources\appsandbox-displays.exe', 'resources\appsandbox-clipboard.exe',
+    'resources\appsandbox-clipboard-reader.exe', 'resources\appsandbox-audio.exe',
+    'drivers\devcon.exe'
+) + $driverFiles
+if (-not (Test-Path -LiteralPath $upgradeTool -PathType Leaf)) { throw "Missing upgrade tool: $upgradeTool" }
+foreach ($file in $upgradeFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { throw "Missing upgrade payload: $file" }
+}
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$upgradeArchive = [IO.Compression.ZipFile]::Open((Join-Path $stage $upgradeZip), [IO.Compression.ZipArchiveMode]::Create)
+try {
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($upgradeArchive, $upgradeTool, 'appsandbox-upgrade.exe') | Out-Null
+    foreach ($file in $upgradeFiles) {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($upgradeArchive, (Join-Path $stage $file), $file.Replace('\', '/')) | Out-Null
+    }
+} finally {
+    $upgradeArchive.Dispose()
+}
+Write-Host "Guest upgrade package: $upgradeZip"
+
+$notices = [IO.File]::ReadAllText((Join-Path $repo 'THIRD-PARTY-NOTICES.md'))
+foreach ($file in @('LICENSE', 'vendor/mesa-d3d12/MESA-LICENSE.txt', 'vendor/microsoft-DirectX-Headers/LICENSE',
+                    'vendor/microsoft-gdeflate/LICENSE', 'vendor/dxilconv/LICENSE.TXT', 'vendor/xxhash-v0.8.1/LICENSE')) {
+    $notices += "`r`n--- $file ---`r`n`r`n" + [IO.File]::ReadAllText((Join-Path $repo $file))
+}
+[IO.File]::WriteAllText((Join-Path $stage 'resources\THIRD-PARTY-NOTICES.txt'), $notices, [Text.UTF8Encoding]::new($false))
+
 # Tripwire: the signed drivers come from the deposit (not the build) - fail loudly if any
 # expected artifact is missing rather than shipping a partial zip.
 $required = @(
     'AppSandbox.exe', 'appsandbox_core.dll', 'iso-patch.exe', 'WebView2Loader.dll',
-    'drivers\AppSandboxVDD.dll', 'drivers\AppSandboxVDD.inf', 'drivers\AppSandboxVDD.cat',
-    'drivers\AppSandboxVAD.sys', 'drivers\AppSandboxVAD.inf', 'drivers\AppSandboxVAD.cat',
-    'drivers\AppSandboxSHM.sys', 'drivers\AppSandboxSHM.inf', 'drivers\AppSandboxSHM.cat',
-    'drivers\devcon.exe', 'resources', 'web',
+    'drivers\devcon.exe', 'resources', 'resources\THIRD-PARTY-NOTICES.txt', 'web', $upgradeZip,
     'headless-api\asb.py', 'headless-api\README.md', 'headless-api\examples', 'headless-api\tests'
-)
+) + $driverFiles
 if ($Platform -eq 'x64') {
+    $required += 'appsandbox-cuda-updater.exe'
     $required += 'resources\nvidia\appsandbox-nvidia-vk-gl-shim.dll', 'resources\nvidia\appsandbox-nvidia-vk-gl-shim32.dll'
     $required += 'resources\nvidia\appsandbox-nvidia-dlss-shim.dll'
     $required += 'resources\nvidia\appsandbox-nvidia-cuda-shim.dll', 'resources\nvidia\appsandbox-nvidia-opencl-shim.dll'
+} else {
+    $required += @($gpuResources | ForEach-Object { "resources\" + $_.Replace('/','\') })
+    $required += 'resources\gpu\sha256.json'
 }
 $missing = @($required | Where-Object { -not (Test-Path (Join-Path $stage $_)) })
 if ($missing.Count) { throw "Refusing to package - missing expected artifacts: $($missing -join ', ')" }

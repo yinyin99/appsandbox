@@ -236,8 +236,22 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     if (_preparingInput) --_preparingInput;
     [self updateInputControl];
 }
+- (void)populateViewerOptions:(NSMenu *)menu {
+    NSMenuItem *item = [menu addItemWithTitle:@"Share clipboard" action:@selector(toggleClipboardSharing:) keyEquivalent:@""];
+    item.target = self;
+    item.state = asb_mac_vm_clipboard_sharing_enabled(self.vmId) ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
 - (NSEvent *)routeViewerInput:(NSEvent *)event {
     if (event.window!=self.window) return event;
+    if (event.type == NSEventTypeRightMouseDown && !self.window.attachedSheet) {
+        NSPoint location = event.locationInWindow;
+        if (location.y >= NSMaxY(self.window.contentLayoutRect) && location.y < self.window.frame.size.height) {
+            [AsbVmMenuPanel showInWindow:self.window atPoint:[self.window convertPointToScreen:location] alignRight:NO
+                                 viewer:(AsbViewerWindow *)self.window actions:nil select:nil];
+            return nil;
+        }
+    }
     BOOL allowed=[self updateInputControl];
     BOOL key=event.type==NSEventTypeKeyDown || event.type==NSEventTypeKeyUp || event.type==NSEventTypeFlagsChanged;
     if (!key && [_overlay handleViewerMouseEvent:event]) return nil;
@@ -260,8 +274,33 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     [_inputTimer invalidate];_inputTimer=nil;
     [_overlay invalidate];_overlay=nil;
 }
+- (void)toggleClipboardSharing:(id)sender {
+    (void)sender;
+    asb_mac_vm_set_clipboard_sharing_enabled(self.vmId, !asb_mac_vm_clipboard_sharing_enabled(self.vmId));
+}
 - (void)dealloc { [self stopInputMonitor]; }
 
+
+- (void)updateGridDisplayForSize:(NSSize)size {
+    if (_offscreen || self.userClosed) return;
+    NSSize pixels = [self.vmView convertSizeToBacking:size];
+    const CGFloat stripHeight = 512;
+    if (pixels.height <= 0 || pixels.height >= stripHeight || pixels.width <= pixels.height) {
+        if (!self.vmView.automaticallyReconfiguresDisplay) self.vmView.automaticallyReconfiguresDisplay = YES;
+        return;
+    }
+    VZGraphicsDisplay *display = self.vm.machine.graphicsDevices.firstObject.displays.firstObject;
+    if (!display) return;
+    CGFloat width = MIN(DISPLAY_MAX_WIDTH, 2 * round(0.5 * stripHeight * pixels.width / pixels.height));
+    NSSize target = NSMakeSize(width, stripHeight);
+    self.vmView.automaticallyReconfiguresDisplay = NO;
+    if (NSEqualSizes(display.sizeInPixels, target)) return;
+    NSError *error = nil;
+    if (![display reconfigureWithSizeInPixels:target error:&error]) {
+        NSLog(@"Unable to resize macOS display in Swarm Manager to %@: %@", NSStringFromSize(target), error);
+        self.vmView.automaticallyReconfiguresDisplay = YES;
+    }
+}
 
 - (instancetype)initWithVzVm:(VzVm *)vm vmId:(uint64_t)vmId {
     return [self initWithVzVm:vm vmId:vmId offscreen:NO];
@@ -292,6 +331,14 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     _vm = vm;
     _vmId = vmId;
     _offscreen=offscreen;
+    if (!offscreen) {
+        AsbViewerWindow *viewer = (AsbViewerWindow *)window;
+        viewer.vmName = vm.name;
+        viewer.vmId = vmId;
+        __weak VzDisplayWindow *weakSelf = self;
+        viewer.populateViewerOptions = ^(NSMenu *menu) { [weakSelf populateViewerOptions:menu]; };
+        viewer.gridWillResize = ^(NSSize size) { [weakSelf updateGridDisplayForSize:size]; };
+    }
     self.userClosed=offscreen;
     _vmView = [[VZVirtualMachineView alloc] initWithFrame:frame];
     _vmView.capturesSystemKeys = !offscreen;
@@ -324,20 +371,32 @@ int asb_mac_native_input_connect(const AsbMacHeadlessTarget *target)
     self.userClosed = NO;
     [self updateInputControl];
     asb_events_changed();
-    [self showWindow:nil];
-    /* Bring the window to the front. The headless daemon is an Accessory app, so
-       its window would otherwise open behind the active app; activating brings it
-       forward and gives it key focus. Harmless in the GUI (already the active app). */
-    [NSApp activateIgnoringOtherApps:YES];
-    [self.window makeKeyAndOrderFront:nil];
+    BOOL grid = !_offscreen && ((AsbViewerWindow *)self.window).inGrid;
+    if (!grid) {
+        [self showWindow:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.window makeKeyAndOrderFront:nil];
+    }
     /* VZ doesn't surface view-attach events to the guest, so the host
      * pushes mute / clipboard-sync commands to the guest agent on
      * show / focus changes. No-ops if the agent isn't online yet. */
     asb_mac_vm_set_audio_muted(self.vmId, NO);
-    asb_mac_vm_set_clipboard_sync(self.vmId, YES);
+    asb_mac_vm_set_clipboard_sync(self.vmId, !grid || self.window.isKeyWindow);
 }
 
 #pragma mark - NSWindowDelegate
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    if (!_offscreen && ((AsbViewerWindow *)self.window).inGrid) [self updateGridDisplayForSize:self.vmView.bounds.size];
+}
+
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    [(AsbViewerWindow *)window fullscreenTransitionFinished];
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    [(AsbViewerWindow *)window fullscreenTransitionFinished];
+}
 
 - (void)windowWillClose:(NSNotification *)notification {
     self.userClosed=YES;

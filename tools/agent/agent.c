@@ -28,7 +28,13 @@
 #include <stdarg.h>
 #include "p9copy.h"
 #include "gl_vk_provision.h"
+#include "display_settings.h"
+#include "../../src/core/protocol.h"
 #include "../transport/asb_transport.h"
+#include "../transport/asb_files.h"
+
+#define ASB_AGENT_STRINGIZE_VALUE(value) #value
+#define ASB_AGENT_STRINGIZE(value) ASB_AGENT_STRINGIZE_VALUE(value)
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
@@ -41,6 +47,8 @@
 /* GUID_DEVCLASS_DISPLAY = {4D36E968-E325-11CE-BFC1-08002BE10318} */
 static const GUID GUID_DISPLAY_CLASS =
     { 0x4d36e968, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
+
+#include "vdd-status.h"
 
 /* DEVPKEY_Device_DriverInfPath = {A8B865DD-2E3D-4094-AD97-E593A70C75D6}, 5 */
 static const DEVPROPKEY DPKEY_DriverInfPath =
@@ -77,6 +85,8 @@ static HANDLE                g_stop_event;
 static AsbConn *             g_client_sock = NULL; /* Active persistent connection */
 static volatile BOOL         g_os_shutting_down = FALSE;
 static CRITICAL_SECTION      g_send_cs;     /* Protects send_line from concurrent callers */
+static HMODULE              g_sas_module;
+static void (WINAPI *g_send_sas)(BOOL);
 
 /* ---- Logging ---- */
 
@@ -157,6 +167,9 @@ typedef struct {
     int          count;
     AsbConn *    notify_sock;    /* Socket to send progress/done to host */
     volatile BOOL copying;
+    HANDLE       thread;
+    BOOL         activation_pending;
+    volatile LONG cancelled;
 } GpuCopyState;
 
 static GpuCopyState g_gpu_copy = {0};
@@ -169,12 +182,15 @@ static BOOL enable_privilege(LPCWSTR priv_name);
 
 /* Check if any Display class device using vrd.inf has error code 43.
    Returns TRUE if at least one vrd.inf device has problem 43. */
-static BOOL check_gpu_error43(void)
+static BOOL check_gpu_error43(BOOL *present, BOOL *ready)
 {
     HDEVINFO devs;
     SP_DEVINFO_DATA dev_info;
     DWORD idx;
     BOOL found_error43 = FALSE;
+
+    if (present) *present = FALSE;
+    if (ready) *ready = FALSE;
 
     devs = SetupDiGetClassDevsW(&GUID_DISPLAY_CLASS, NULL, NULL, DIGCF_PRESENT);
     if (devs == INVALID_HANDLE_VALUE) {
@@ -203,6 +219,8 @@ static BOOL check_gpu_error43(void)
         if (_wcsicmp(inf_path, L"vrd.inf") != 0)
             continue;
 
+        if (present) *present = TRUE;
+
         agent_log("GPU check: found vrd.inf device: %ls", dev_id);
 
         cr = CM_Get_DevNode_Status(&status, &problem, dev_info.DevInst, 0);
@@ -211,6 +229,7 @@ static BOOL check_gpu_error43(void)
             continue;
         }
 
+        if (ready && (status & DN_STARTED) && !problem) *ready = TRUE;
         if (problem == 43) {
             agent_log("GPU check: device %ls has error 43.", dev_id);
             found_error43 = TRUE;
@@ -227,15 +246,16 @@ static BOOL check_gpu_error43(void)
 /* Disable and re-enable vrd.inf display devices.
    If only_error43 is TRUE, only cycles devices with problem code 43.
    If FALSE, cycles all vrd.inf devices (used at preshutdown). */
-static void cycle_gpu_devices(AsbConn *notify_sock, BOOL only_error43)
+static BOOL cycle_gpu_devices(AsbConn *notify_sock, BOOL only_error43)
 {
     HDEVINFO devs;
     SP_DEVINFO_DATA dev_info;
     DWORD idx;
     char msg[512];
+    BOOL result = TRUE;
 
     devs = SetupDiGetClassDevsW(&GUID_DISPLAY_CLASS, NULL, NULL, DIGCF_PRESENT);
-    if (devs == INVALID_HANDLE_VALUE) return;
+    if (devs == INVALID_HANDLE_VALUE) return FALSE;
 
     dev_info.cbSize = sizeof(dev_info);
     for (idx = 0; SetupDiEnumDeviceInfo(devs, idx, &dev_info); idx++) {
@@ -267,6 +287,7 @@ static void cycle_gpu_devices(AsbConn *notify_sock, BOOL only_error43)
 
         cr = CM_Disable_DevNode(dev_info.DevInst, 0);
         if (cr != CR_SUCCESS) {
+            result = FALSE;
             agent_log("GPU cycle: CM_Disable_DevNode failed (%lu).", cr);
             sprintf_s(msg, sizeof(msg), "gpu_device_status:disable failed (%lu)", cr);
             if (notify_sock != NULL) send_line(notify_sock, msg);
@@ -281,6 +302,7 @@ static void cycle_gpu_devices(AsbConn *notify_sock, BOOL only_error43)
 
         cr = CM_Enable_DevNode(dev_info.DevInst, 0);
         if (cr != CR_SUCCESS) {
+            result = FALSE;
             agent_log("GPU cycle: CM_Enable_DevNode failed (%lu).", cr);
             sprintf_s(msg, sizeof(msg), "gpu_device_status:enable failed (%lu)", cr);
             if (notify_sock != NULL) send_line(notify_sock, msg);
@@ -293,6 +315,7 @@ static void cycle_gpu_devices(AsbConn *notify_sock, BOOL only_error43)
     }
 
     SetupDiDestroyDeviceInfoList(devs);
+    return result;
 }
 
 /* WTS constants — defined manually to avoid wtsapi32.h dependency (dynamic load) */
@@ -392,94 +415,48 @@ static BOOL logoff_session(DWORD session_id)
     return result;
 }
 
-/* SendSAS from a service is honoured only when the SoftwareSASGeneration policy
-   has the "services" bit (1) set; absent/0 disables it. Set that bit (0 -> 1,
-   2 -> 3 keeps the ease-of-access bit) before sending. */
-static BOOL ensure_sas_policy(void)
+static DWORD start_quiet(wchar_t *cmd, HANDLE *process)
 {
-    HKEY key;
-    DWORD value = 0, size = sizeof(value), type = 0, wanted;
-    LONG rc;
-
-    rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                         L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-                         0, NULL, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, NULL, &key, NULL);
-    if (rc != ERROR_SUCCESS) {
-        agent_log("SendSAS: cannot open Policies\\System (%ld).", rc);
-        return FALSE;
-    }
-    if (RegQueryValueExW(key, L"SoftwareSASGeneration", NULL, &type,
-                         (BYTE *)&value, &size) != ERROR_SUCCESS || type != REG_DWORD)
-        value = 0;
-    wanted = value | 1;
-    if (wanted != value) {
-        rc = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD,
-                            (const BYTE *)&wanted, sizeof(wanted));
-        if (rc != ERROR_SUCCESS)
-            agent_log("SendSAS: cannot set SoftwareSASGeneration (%ld).", rc);
-        else
-            agent_log("SendSAS: SoftwareSASGeneration %lu -> %lu.", value, wanted);
-    }
-    RegCloseKey(key);
-    return rc == ERROR_SUCCESS;
-}
-
-/* Send the Secure Attention Sequence (Ctrl+Alt+Del) to the console session via
-   sas.dll!SendSAS. AsUser=FALSE is the service-context form: it works because
-   the agent runs as a Windows service. SendSAS cannot be synthesized with
-   SendInput, so this is the only way for the host to deliver Ctrl+Alt+Del. */
-static BOOL send_sas(void)
-{
-    typedef VOID (WINAPI *PFN_SendSAS)(BOOL);
-
-    HMODULE sas;
-    PFN_SendSAS pfnSendSAS;
-
-    if (!ensure_sas_policy()) return FALSE;
-
-    sas = LoadLibraryW(L"sas.dll");
-    if (!sas) {
-        agent_log("SendSAS: LoadLibrary(sas.dll) failed (%lu).", GetLastError());
-        return FALSE;
-    }
-
-    pfnSendSAS = (PFN_SendSAS)GetProcAddress(sas, "SendSAS");
-    if (!pfnSendSAS) {
-        agent_log("SendSAS: export not found (%lu).", GetLastError());
-        FreeLibrary(sas);
-        return FALSE;
-    }
-
-    pfnSendSAS(FALSE);
-    agent_log("SendSAS: Secure Attention Sequence sent.");
-    FreeLibrary(sas);
-    return TRUE;
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = { 0 };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &si, &pi)) return GetLastError();
+    CloseHandle(pi.hThread);
+    *process = pi.hProcess;
+    return ERROR_SUCCESS;
 }
 
 /* Run a command hidden and wait for it (used for takeown/icacls). The cmd buffer
    must be writable (CreateProcessW may modify it). */
 static DWORD run_quiet(wchar_t *cmd)
 {
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = { 0 };
-    DWORD result;
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                       NULL, NULL, &si, &pi)) {
-        DWORD wait = WaitForSingleObject(pi.hProcess, 30000);
+    HANDLE process;
+    DWORD result = start_quiet(cmd, &process);
+    if (result == ERROR_SUCCESS) {
+        DWORD wait = WaitForSingleObject(process, 30000);
         if (wait == WAIT_OBJECT_0) {
-            if (!GetExitCodeProcess(pi.hProcess, &result))
+            if (!GetExitCodeProcess(process, &result))
                 result = GetLastError();
         } else {
             result = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
         }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    } else {
-        result = GetLastError();
+        CloseHandle(process);
     }
     return result;
+}
+
+static void grow_system_volume(void)
+{
+    wchar_t cmd[] = L"powershell.exe -NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; "
+        L"$letter=[char]$env:SystemDrive[0]; $part=Get-Partition -DriveLetter $letter; "
+        L"$max=(Get-PartitionSupportedSize -DriveLetter $letter).SizeMax; "
+        L"if ($max -gt ($part.Size + 1MB)) { Resize-Partition -DriveLetter $letter -Size $max -Confirm:$false }\"";
+    HANDLE process;
+    DWORD result = start_quiet(cmd, &process);
+    if (result == ERROR_SUCCESS) CloseHandle(process);
+    else agent_log("Could not start system volume expansion (%lu).", result);
 }
 
 /* Deploy the AppSandbox public key into administrators_authorized_keys -- the file
@@ -513,34 +490,26 @@ static BOOL deploy_ssh_key(const char *pubkey)
     return TRUE;
 }
 
-static void gl_provision(const wchar_t *dir, const wchar_t *native_dir)
+static BOOL gl_provision(const wchar_t *dir, const wchar_t *native_dir, BOOL disable)
 {
     wchar_t path[MAX_PATH], sys[MAX_PATH], dst[MAX_PATH];
     HKEY key;
-    DWORD zero = 0;
+    DWORD zero = disable ? 1 : 0;
     BOOL native_runtime = FALSE;
+    BOOL result = TRUE;
 
     agent_log("GL: provisioning GPU runtimes from %ls", dir[0] ? dir : native_dir);
 
-    /* dxil.dll -> System32 (OpenGLOn12 / vulkan_dzn load it by leaf name). */
-    if (dir[0] && GetSystemDirectoryW(sys, MAX_PATH)) {
-        swprintf_s(path, MAX_PATH, L"%s\\dxil.dll", dir);
-        swprintf_s(dst, MAX_PATH, L"%s\\dxil.dll", sys);
-        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-            if (CopyFileW(path, dst, FALSE))
-                agent_log("GL: staged dxil.dll to System32.");
-            else
-                agent_log("GL: dxil.dll -> System32 failed (%lu).", GetLastError());
-        }
-    }
-
     if (GetSystemDirectoryW(sys, MAX_PATH)) {
-        if (gl_vk_provision_runtime(dir, native_dir, sys, &native_runtime))
+        if (gl_vk_provision_runtime(disable ? L"" : dir, native_dir, sys, &native_runtime))
             agent_log("GL: OpenGL runtime provisioned in System32.");
-        else
+        else {
             agent_log("GL: opengl32 -> System32 failed (%lu).", GetLastError());
+            result = FALSE;
+        }
     } else {
         agent_log("GL: GetSystemDirectory failed; OpenGL not deployed.");
+        result = FALSE;
     }
 
     /* OpenCL: Khronos vendor key — value name = ICD path, data 0 (= load it). */
@@ -549,10 +518,11 @@ static void gl_provision(const wchar_t *dir, const wchar_t *native_dir)
         if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
             if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\OpenCL\\Vendors",
                     0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
-                RegSetValueExW(key, path, 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero));
+                if (RegSetValueExW(key, path, 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero)) != ERROR_SUCCESS)
+                    result = FALSE;
                 RegCloseKey(key);
                 agent_log("GL: registered OpenCL ICD %ls", path);
-            }
+            } else result = FALSE;
         }
     }
 
@@ -566,19 +536,35 @@ static void gl_provision(const wchar_t *dir, const wchar_t *native_dir)
         UINT length = GetWindowsDirectoryW(dst, MAX_PATH);
         if (!length || length >= MAX_PATH ||
             swprintf_s(path, MAX_PATH, L"%s\\AppSandbox\\d3dlayers\\dzn_icd.json", dst) < 0)
-            return;
+            return FALSE;
     }
     if (native_runtime || GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
-        DWORD disabled = native_runtime ? 1 : 0;
+        DWORD disabled = native_runtime || disable ? 1 : 0;
         if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\Vulkan\\Drivers",
                 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
-            RegSetValueExW(key, path, 0, REG_DWORD, (const BYTE *)&disabled, sizeof(disabled));
+            if (RegSetValueExW(key, path, 0, REG_DWORD, (const BYTE *)&disabled, sizeof(disabled)) != ERROR_SUCCESS)
+                result = FALSE;
             RegCloseKey(key);
-            if (!native_runtime) agent_log("GL: registered Vulkan (Dozen) ICD %ls", path);
-        }
+            if (!native_runtime && !disable) agent_log("GL: registered Vulkan (Dozen) ICD %ls", path);
+        } else result = FALSE;
     }
 
+#if defined(_M_ARM64)
+    if (dir[0]) {
+        swprintf_s(path, MAX_PATH, L"%s\\dzn_icd-x64.json", dir);
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Khronos\\Vulkan\\Drivers",
+                    0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
+                if (RegSetValueExW(key, path, 0, REG_DWORD, (const BYTE *)&zero, sizeof(zero)) != ERROR_SUCCESS)
+                    result = FALSE;
+                RegCloseKey(key);
+            } else result = FALSE;
+        }
+    }
+#endif
+
     agent_log("GL: provisioning complete.");
+    return result;
 }
 
 /* NVIDIA's installer makes DRS writable by desktop and packaged applications.
@@ -625,6 +611,119 @@ static BOOL nvidia_drs_prepare(const wchar_t *dir)
     return TRUE;
 }
 
+static BOOL gpu_copy_cancelled(void *context)
+{
+    GpuCopyState *state = (GpuCopyState *)context;
+    return InterlockedCompareExchange(&state->cancelled, FALSE, FALSE) ||
+           WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0;
+}
+
+static HRESULT provision_video_decoder(const wchar_t *directory, BOOL disable)
+{
+    typedef HRESULT (WINAPI *RegisterDecoder)(void);
+    wchar_t path[MAX_PATH];
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls\\asb_video_decoder.dll", directory) < 0)
+        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    HANDLE input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (input == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (disable && (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)) return S_OK;
+        return HRESULT_FROM_WIN32(error);
+    }
+    if (!gpu_verify_signed_file(path, input)) {
+        CloseHandle(input);
+        return TRUST_E_SUBJECT_NOT_TRUSTED;
+    }
+    HMODULE module = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HRESULT status = module ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+    CloseHandle(input);
+    if (FAILED(status)) return status;
+    RegisterDecoder register_decoder = (RegisterDecoder)GetProcAddress(module, disable ? "DllUnregisterServer" : "DllRegisterServer");
+    status = register_decoder ? register_decoder() : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    FreeLibrary(module);
+    return status;
+}
+
+static BOOL prepare_metal_driver_package(const wchar_t *directory)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    SC_HANDLE service = scm ? OpenServiceW(scm, L"VirtualRender", SERVICE_QUERY_CONFIG) : NULL;
+    QUERY_SERVICE_CONFIGW *config = NULL;
+    DWORD size = 0;
+    wchar_t windows[MAX_PATH], source[MAX_PATH], destination[MAX_PATH], cmd[MAX_PATH * 2 + 200];
+    const wchar_t *image;
+    BOOL result = FALSE;
+    if (!service) goto done;
+    QueryServiceConfigW(service, NULL, 0, &size);
+    if (!size || !(config = malloc(size)) ||
+        !QueryServiceConfigW(service, config, size, &size)) goto done;
+    if (!GetWindowsDirectoryW(windows, MAX_PATH)) goto done;
+    image = config->lpBinaryPathName;
+    if (!_wcsnicmp(image, L"\\SystemRoot\\", 12))
+        result = swprintf_s(source, MAX_PATH, L"%s\\%s", windows, image + 12) >= 0;
+    else if (!_wcsnicmp(image, L"System32\\", 9))
+        result = swprintf_s(source, MAX_PATH, L"%s\\%s", windows, image) >= 0;
+    else {
+        DWORD length = ExpandEnvironmentStringsW(image, source, MAX_PATH);
+        result = length && length <= MAX_PATH;
+    }
+    if (!result || _wcsnicmp(source, windows, wcslen(windows)) ||
+        source[wcslen(windows)] != L'\\' || !wcsrchr(source, L'\\') ||
+        _wcsicmp(wcsrchr(source, L'\\') + 1, L"vrd.sys")) {
+        result = FALSE;
+        goto done;
+    }
+    result = swprintf_s(destination, MAX_PATH, L"%s\\vrd.sys", directory) >= 0 &&
+        gpu_replace_file(source, destination);
+    if (result) {
+        swprintf_s(cmd, ARRAYSIZE(cmd),
+            L"\"%s\\System32\\icacls.exe\" \"%s\" /grant *S-1-15-2-1:(OI)(CI)RX *S-1-15-2-2:(OI)(CI)RX /T /C /Q",
+            windows, directory);
+        result = run_quiet(cmd) == ERROR_SUCCESS;
+    }
+done:
+    free(config);
+    if (service) CloseServiceHandle(service);
+    if (scm) CloseServiceHandle(scm);
+    return result;
+}
+
+static BOOL metal_gpu_ready(GpuCopyState *state, BOOL activate)
+{
+    BOOL present = FALSE, ready = FALSE;
+    for (int attempt = 0; attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+        check_gpu_error43(&present, &ready);
+        if (present) {
+            if (!activate && ready) return TRUE;
+            if (!cycle_gpu_devices(state->notify_sock, FALSE)) return FALSE;
+            break;
+        }
+        Sleep(500);
+    }
+    for (int attempt = 0; attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+        check_gpu_error43(NULL, &ready);
+        if (ready) return TRUE;
+        Sleep(500);
+    }
+    return FALSE;
+}
+
+static BOOL disable_metal_gpu_runtimes(void)
+{
+    wchar_t dir[MAX_PATH], video[MAX_PATH];
+    UINT length = GetWindowsDirectoryW(dir, MAX_PATH);
+    if (!length || length >= MAX_PATH ||
+        swprintf_s(video, MAX_PATH, L"%s\\AppSandbox\\video", dir) < 0 ||
+        wcscat_s(dir, MAX_PATH, L"\\AppSandbox\\d3dlayers") != 0) return FALSE;
+    DWORD attributes = GetFileAttributesW(dir);
+    BOOL result = TRUE;
+    if (attributes != INVALID_FILE_ATTRIBUTES)
+        result = (attributes & FILE_ATTRIBUTE_DIRECTORY) && gl_provision(dir, L"", TRUE);
+    else if (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+        result = FALSE;
+    return SUCCEEDED(provision_video_decoder(video, TRUE)) && result;
+}
+
 static DWORD WINAPI gpu_copy_thread(LPVOID param)
 {
     GpuCopyState *state = (GpuCopyState *)param;
@@ -632,10 +731,14 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
     int total_files = 0;
     int failed_shares = 0;
     char msg[256];
-    wchar_t gl_dir[MAX_PATH], native_dir[MAX_PATH];
+    wchar_t gl_dir[MAX_PATH], native_dir[MAX_PATH], video_dir[MAX_PATH], metal_dir[MAX_PATH];
+    BOOL (*commit_default)(const wchar_t *, const wchar_t *) =
+        asb_transport_is_ivshmem() ? gpu_replace_file : NULL;
 
     gl_dir[0] = 0;
     native_dir[0] = 0;
+    video_dir[0] = 0;
+    metal_dir[0] = 0;
     agent_log("GPU copy starting (%d shares)...", state->count);
 
     for (i = 0; i < state->count; i++) {
@@ -644,10 +747,27 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
         int files = 0;
         int rc;
 
+        if (gpu_copy_cancelled(state)) {
+            failed_shares++;
+            break;
+        }
         dest_wide[0] = 0;
         if (MultiByteToWideChar(CP_UTF8, 0, si->dest_path, -1, dest_wide, MAX_PATH) == 0) {
             agent_log("GPU copy share '%s': dest path conversion failed (%lu), skipping.",
                       si->share_name, GetLastError());
+            failed_shares++;
+            continue;
+        }
+
+        BOOL metal = strcmp(si->share_name, "AppSandbox.Drv.Metal") == 0;
+        BOOL video = strcmp(si->share_name, "AppSandbox.VideoCodecs") == 0;
+        if (metal && (!asb_transport_is_ivshmem() || _wcsicmp(dest_wide, L"C:\\Windows\\System32\\HostDriverStore\\FileRepository\\asbmetal.inf_arm64_development"))) {
+            failed_shares++;
+            continue;
+        }
+        if (video && (!asb_transport_is_ivshmem() || _wcsicmp(dest_wide, L"C:\\Windows\\AppSandbox\\video") ||
+            strcmp(si->filter, "asb_video_decoder.dll"))) {
+            agent_log("Invalid video codec payload destination or file list.");
             failed_shares++;
             continue;
         }
@@ -665,7 +785,9 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
             /* This list is also sent after reconnects. Seed missing files;
                existing profiles belong to the guest. The host's runtime
                lock file is recreated locally by NVIDIA when needed. */
-            const P9CopyOptions options = { TRUE, "nvdrswr.lk", NULL };
+            const P9CopyOptions options = {
+                TRUE, "nvdrswr.lk", NULL, NULL, NULL, NULL, gpu_copy_cancelled, state
+            };
             if (nvidia_drs_prepare(dest_wide))
                 rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
                                      si->filter[0] ? si->filter : NULL,
@@ -676,21 +798,26 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
             const P9CopyOptions options = {
                 FALSE, NULL, "appsandbox-nvidia-vk-gl-shim.dll;appsandbox-nvidia-vk-gl-shim32.dll;"
                              "appsandbox-nvidia-dlss-shim.dll;appsandbox-nvidia-cuda-shim.dll;"
-                             "appsandbox-nvidia-opencl-shim.dll"
+                             "appsandbox-nvidia-opencl-shim.dll",
+                NULL, NULL, commit_default, gpu_copy_cancelled, state
             };
             rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
                                  si->filter[0] ? si->filter : NULL,
                                  &options, &files);
         } else if (strncmp(si->share_name, "AppSandbox.Drv.", 15) == 0) {
             const P9CopyOptions options = {
-                FALSE, NULL, NULL, nvidia_opencl_copy_target, nvidia_opencl_commit_copy
+                FALSE, NULL, NULL, nvidia_opencl_copy_target, nvidia_opencl_commit_copy,
+                commit_default, gpu_copy_cancelled, state
             };
             rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
                                  si->filter[0] ? si->filter : NULL,
                                  &options, &files);
         } else {
-            rc = p9_copy_share(50001, si->share_name, dest_wide,
-                               si->filter[0] ? si->filter : NULL, &files);
+            const P9CopyOptions options = {
+                FALSE, NULL, NULL, NULL, NULL, commit_default, gpu_copy_cancelled, state
+            };
+            rc = p9_copy_share_ex(50001, si->share_name, dest_wide,
+                                 si->filter[0] ? si->filter : NULL, &options, &files);
         }
 
         if (rc != P9_OK) {
@@ -700,28 +827,62 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
             agent_log("GPU copy share '%s' done (%d files).", si->share_name, files);
             if (strcmp(si->share_name, "AppSandbox.Nvidia") == 0)
                 wcscpy_s(native_dir, MAX_PATH, dest_wide);
+            if (video)
+                wcscpy_s(video_dir, MAX_PATH, dest_wide);
+            if (metal)
+                wcscpy_s(metal_dir, MAX_PATH, dest_wide);
         }
+        if (files > 0 && strncmp(si->share_name, "AppSandbox.Drv.", 15) == 0)
+            state->activation_pending = TRUE;
         total_files += files;
 
         /* Send progress to host */
         sprintf_s(msg, sizeof(msg), "gpu_copy_progress:%d/%d", i + 1, state->count);
-        if (state->notify_sock != NULL)
+        if (!gpu_copy_cancelled(state) && state->notify_sock != NULL)
             send_line(state->notify_sock, msg);
     }
 
-    if (total_files > 0 && check_gpu_error43()) {
+    if (gpu_copy_cancelled(state)) {
+        agent_log("GPU copy cancelled before provisioning or activation.");
+        state->copying = FALSE;
+        return 0;
+    }
+    if (failed_shares == 0 && metal_dir[0] && !prepare_metal_driver_package(metal_dir)) {
+        agent_log("GPU driver package preparation failed (%lu).", GetLastError());
+        failed_shares++;
+    }
+    if (failed_shares == 0 && (gl_dir[0] || native_dir[0] || gpu_prefers_system_opengl()) &&
+        !gl_provision(gl_dir, native_dir, FALSE))
+        failed_shares++;
+    if (failed_shares == 0 && !gpu_copy_cancelled(state) && !nvidia_runtime_provision(native_dir))
+        failed_shares++;
+
+    if (failed_shares == 0 && !gpu_copy_cancelled(state) && metal_dir[0]) {
+        if (metal_gpu_ready(state, state->activation_pending))
+            state->activation_pending = FALSE;
+        else
+            failed_shares++;
+    } else if (failed_shares == 0 && !gpu_copy_cancelled(state) &&
+               total_files > 0 && check_gpu_error43(NULL, NULL)) {
         agent_log("GPU drivers copied and error 43 detected - attempting device restart.");
-        cycle_gpu_devices(state->notify_sock, TRUE);
-    } else if (total_files > 0) {
-        agent_log("GPU drivers copied, no error 43 - no device restart needed.");
-    } else {
-        agent_log("All GPU driver files already present (pre-staged) - no copy or restart needed.");
+        if (!cycle_gpu_devices(state->notify_sock, TRUE)) failed_shares++;
     }
 
-    if (failed_shares == 0 && (gl_dir[0] || native_dir[0] || gpu_prefers_system_opengl()))
-        gl_provision(gl_dir, native_dir);
-    if (failed_shares == 0 && !nvidia_runtime_provision(native_dir))
-        failed_shares++;
+    if (failed_shares == 0 && video_dir[0] && !gpu_copy_cancelled(state)) {
+        HRESULT status = provision_video_decoder(video_dir, FALSE);
+        for (int attempt = 0; metal_dir[0] && status == DXGI_ERROR_NOT_FOUND &&
+                attempt < 20 && !gpu_copy_cancelled(state); ++attempt) {
+            if (WaitForSingleObject(g_stop_event, 500) != WAIT_TIMEOUT || gpu_copy_cancelled(state))
+                break;
+            status = provision_video_decoder(video_dir, FALSE);
+        }
+        if (FAILED(status)) {
+            agent_log("GPU video codec registration failed (0x%08lx).", (unsigned long)status);
+            failed_shares++;
+        } else {
+            agent_log("GPU video codecs registered.");
+        }
+    }
 
     /* Send final result to host */
     if (failed_shares == 0) {
@@ -734,7 +895,7 @@ static DWORD WINAPI gpu_copy_thread(LPVOID param)
                   failed_shares, state->count);
     }
 
-    if (state->notify_sock != NULL)
+    if (!gpu_copy_cancelled(state) && state->notify_sock != NULL)
         send_line(state->notify_sock, msg);
 
     state->copying = FALSE;
@@ -755,8 +916,18 @@ static void handle_gpu_query_response(AsbConn *client, int share_count)
     }
 
     if (g_gpu_copy.copying) {
-        agent_log("GPU copy already in progress, ignoring.");
+        agent_log("GPU copy already in progress, draining share list.");
+        for (i = 0; i < share_count; i++) {
+            char line[8192];
+            if (recv_line(client, line, sizeof(line)) <= 0) break;
+        }
         return;
+    }
+
+    if (g_gpu_copy.thread) {
+        WaitForSingleObject(g_gpu_copy.thread, INFINITE);
+        CloseHandle(g_gpu_copy.thread);
+        g_gpu_copy.thread = NULL;
     }
 
     g_gpu_copy.count = 0;
@@ -810,10 +981,11 @@ static void handle_gpu_query_response(AsbConn *client, int share_count)
 
     /* Start background copy */
     g_gpu_copy.notify_sock = client;
+    InterlockedExchange(&g_gpu_copy.cancelled, FALSE);
     g_gpu_copy.copying = TRUE;
     thread = CreateThread(NULL, 0, gpu_copy_thread, &g_gpu_copy, 0, NULL);
     if (thread)
-        CloseHandle(thread);
+        g_gpu_copy.thread = thread;
     else {
         agent_log("Failed to create GPU copy thread (error %lu).", GetLastError());
         g_gpu_copy.copying = FALSE;
@@ -1459,7 +1631,7 @@ static void stop_audio_monitor(void)
 /* ---- IDD driver status check ---- */
 
 /* Check the AppSandboxVDD driver state and report "idd_status:<status>" to the host
-   (ok / error / disabled / not_found / unknown), derived from devcon's PnP devnode
+   (ok / error / disabled / not_found / unknown), read from the native PnP devnode
    state. Called once at connect (force=1: always send, so a reconnect re-syncs the
    host's latched idd_ready) AND periodically from the device-check loop (force=0:
    send only on change) -- so the host's display-readiness tracks the LIVE VDD state,
@@ -1468,74 +1640,13 @@ static void stop_audio_monitor(void)
 static void report_idd_status(AsbConn *client, int force)
 {
     static char last_status[16];   /* last value sent (process-global; force=1 overrides on (re)connect) */
-    char output[4096];
-    wchar_t cmd[MAX_PATH];
-    wchar_t exe_dir[MAX_PATH];
-    wchar_t *slash;
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    HANDLE hRead = NULL, hWrite = NULL;
-    SECURITY_ATTRIBUTES sa;
-    DWORD bytes_read;
-    int pos = 0;
-    const char *st = "not_found";
+    AsbVddStatus current = query_vdd_status();
+    const char *st = current.state;
 
-    GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
-    slash = wcsrchr(exe_dir, L'\\');
-    if (slash) *(slash + 1) = L'\0';
-    swprintf_s(cmd, MAX_PATH, L"\"%sdrivers\\devcon.exe\" status Root\\AppSandboxVDD", exe_dir);
+    if (force || strcmp(st, last_status) != 0)
+        agent_log("IDD status: %s (devnode=0x%08lX problem=%lu query=%lu).",
+                  st, current.flags, current.problem, current.error);
 
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = TRUE;
-    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-        st = "not_found"; goto emit;
-    }
-    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
-
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hWrite;
-    si.hStdError = hWrite;
-    si.hStdInput = NULL;
-    ZeroMemory(&pi, sizeof(pi));
-
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        agent_log("IDD status: devcon failed to launch (%lu).", GetLastError());
-        CloseHandle(hRead);
-        CloseHandle(hWrite);
-        st = "not_found"; goto emit;
-    }
-    CloseHandle(hWrite);
-
-    while (ReadFile(hRead, output + pos, (DWORD)(sizeof(output) - pos - 1), &bytes_read, NULL) && bytes_read > 0)
-        pos += (int)bytes_read;
-    output[pos] = '\0';
-    CloseHandle(hRead);
-
-    WaitForSingleObject(pi.hProcess, 5000);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-
-    if (strstr(output, "running")) {
-        agent_log("IDD status: AppSandboxVDD running.");
-        st = "ok";
-    } else if (strstr(output, "problem")) {
-        agent_log("IDD status: AppSandboxVDD has a problem. Output: %s", output);
-        st = "error";
-    } else if (strstr(output, "disabled")) {
-        agent_log("IDD status: AppSandboxVDD disabled.");
-        st = "disabled";
-    } else if (strstr(output, "No matching")) {
-        agent_log("IDD status: AppSandboxVDD not found.");
-        st = "not_found";
-    } else {
-        agent_log("IDD status: unknown. Output: %s", output);
-        st = "unknown";
-    }
-
-emit:
     /* Send only when the value changes (force overrides on connect). */
     if (force || strcmp(st, last_status) != 0) {
         char line[32];
@@ -1586,8 +1697,8 @@ static BOOL run_devcon(const wchar_t *args, char *output, int output_size, DWORD
     }
     CloseHandle(hWrite);
 
-    /* Wait for devcon to finish (10s max). If it hangs, kill it and report failure so the
-       caller never acts on a partial result (a killed status check used to trigger a restart). */
+    /* Fork: wait for devcon to finish (10s max). If it hangs, kill it and report failure so the
+       caller never acts on a partial result. */
     if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_TIMEOUT) {
         agent_log("run_devcon: process timed out, killing.");
         TerminateProcess(pi.hProcess, 1);
@@ -1613,63 +1724,118 @@ static BOOL run_devcon(const wchar_t *args, char *output, int output_size, DWORD
 
 /* ---- VDD device check: restart if not running ---- */
 
+static SRWLOCK g_display_lock = SRWLOCK_INIT;
+static BOOL g_display_monitor_enabled = TRUE;
+
+static void disable_hyperv_adapter(void)
+{
+    static const wchar_t prefix[] = L"VMBUS\\{DA0A7802-E377-4AAC-8E77-0558EB1073F8}\\";
+    HDEVINFO devices = SetupDiGetClassDevsW(&GUID_DISPLAY_CLASS, NULL, NULL, DIGCF_PRESENT);
+    if (devices == INVALID_HANDLE_VALUE) {
+        agent_log("Hyper-V Video: device enumeration failed (%lu).", GetLastError());
+        return;
+    }
+    SP_DEVINFO_DATA device = {0};
+    device.cbSize = sizeof(device);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devices, i, &device); ++i) {
+        wchar_t instance[MAX_DEVICE_ID_LEN] = {0};
+        if (CM_Get_Device_IDW(device.DevInst, instance, ARRAYSIZE(instance), 0) != CR_SUCCESS ||
+            _wcsnicmp(instance, prefix, ARRAYSIZE(prefix) - 1)) continue;
+        CONFIGRET enabled = CM_Enable_DevNode(device.DevInst, 0);
+        CONFIGRET disabled = CM_Disable_DevNode(device.DevInst, 0);
+        agent_log("Hyper-V Video: startup enable=%lu, disable=%lu.",
+                  CM_MapCrToWin32Err(enabled, ERROR_GEN_FAILURE),
+                  CM_MapCrToWin32Err(disabled, ERROR_GEN_FAILURE));
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+}
+
 static void ensure_vdd_running(void)
 {
     char output[4096];
     DWORD exit_code = 0;
+    AsbVddStatus current;
 
-    if (!run_devcon(L"status Root\\AppSandboxVDD", output, sizeof(output), &exit_code)) {
-        agent_log("ensure_vdd_running: devcon status did not complete; skipping this check.");
-        return;
+    AcquireSRWLockShared(&g_display_lock);
+    if (!g_display_monitor_enabled) goto done;
+    current = query_vdd_status();
+
+    if (!strcmp(current.state, "ok") || !strcmp(current.state, "not_found"))
+        goto done;
+    if (!strcmp(current.state, "unknown")) {
+        agent_log("VDD: status inconclusive; preserving device (devnode=0x%08lX problem=%lu query=%lu).",
+                  current.flags, current.problem, current.error);
+        goto done;
     }
-
-    if (strstr(output, "running"))
-        return;
-
-    if (strstr(output, "No matching"))
-        return; /* not installed yet */
-
-    /* A device in CM_PROB_DISABLED (explicitly disabled) has its CONFIGFLAG_DISABLED bit set;
-       `devcon restart` (DICS_PROPCHANGE: stop->start) reports success but CANNOT clear that bit,
-       so the device snaps straight back to disabled. Only `devcon enable` (DICS_ENABLE) clears it.
-       So: ENABLE a disabled device; RESTART a stuck-but-enabled ("problem") one. */
-    if (strstr(output, "disabled")) {
+    if (!strcmp(current.state, "disabled")) {
         agent_log("VDD: disabled - enabling.");
         if (!run_devcon(L"enable Root\\AppSandboxVDD", output, sizeof(output), &exit_code)) {
             agent_log("VDD enable: devcon did not complete.");
-            return;
+            goto done;
         }
         agent_log("VDD enable (exit=%lu): %.400s", exit_code, output);
-        return;
+        goto done;
     }
-
-    if (strstr(output, "problem"))
-        agent_log("VDD: problem - restarting.");
-    else
-        agent_log("VDD: unknown state - restarting.");
-
+    agent_log("VDD: confirmed problem %lu - restarting.", current.problem);
     if (!run_devcon(L"restart Root\\AppSandboxVDD", output, sizeof(output), &exit_code)) {
         agent_log("VDD restart: devcon did not complete.");
-        return;
+        goto done;
     }
     agent_log("VDD restart (exit=%lu): %.400s", exit_code, output);
+done:
+    ReleaseSRWLockShared(&g_display_lock);
 }
 
-static SRWLOCK g_display_lock = SRWLOCK_INIT;
 static HANDLE g_display_process;
+static HANDLE g_display_events[ASB_DISPLAY_EVENT_COUNT];
 static DWORD g_display_session = 0xFFFFFFFF;
+
+static BOOL display_helper_path(wchar_t *path, DWORD capacity)
+{
+    DWORD length = GetModuleFileNameW(NULL, path, capacity);
+    if (!length || length >= capacity) return FALSE;
+    wchar_t *slash = wcsrchr(path, L'\\');
+    if (!slash) return FALSE;
+    slash[1] = 0;
+    if (wcscat_s(path, capacity, L"appsandbox-displays.exe") != 0) return FALSE;
+    DWORD attributes = GetFileAttributesW(path);
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static void report_display_monitor(AsbConn *client)
+{
+    wchar_t path[MAX_PATH];
+    AcquireSRWLockShared(&g_display_lock);
+    const char *state = !display_helper_path(path, ARRAYSIZE(path)) ? "unsupported" :
+        g_display_monitor_enabled ? "enabled" : "disabled";
+    char line[64];
+    sprintf_s(line, sizeof(line), "display_monitor:%s", state);
+    ReleaseSRWLockShared(&g_display_lock);
+    send_line(client, line);
+}
 
 static void close_display_helper(void)
 {
+    HANDLE stop = g_display_events[ASB_DISPLAY_STOP];
     if (g_display_process) {
         if (WaitForSingleObject(g_display_process, 0) != WAIT_OBJECT_0) {
-            TerminateProcess(g_display_process, 0);
-            WaitForSingleObject(g_display_process, 3000);
+            if (!stop || !SetEvent(stop) ||
+                WaitForSingleObject(g_display_process, 3000) != WAIT_OBJECT_0) {
+                agent_log("Display monitor: graceful stop failed, terminating.");
+                TerminateProcess(g_display_process, 0);
+                WaitForSingleObject(g_display_process, 3000);
+            } else {
+                agent_log("Display monitor: stopped gracefully.");
+            }
         }
         CloseHandle(g_display_process);
         g_display_process = NULL;
     }
     g_display_session = 0xFFFFFFFF;
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i) {
+        if (g_display_events[i]) CloseHandle(g_display_events[i]);
+        g_display_events[i] = NULL;
+    }
 }
 
 static void stop_display_monitor(void)
@@ -1682,10 +1848,10 @@ static void stop_display_monitor(void)
 static void ensure_display_monitor(void)
 {
     HANDLE cur_token = NULL, dup_token = NULL;
+    HANDLE events[ASB_DISPLAY_EVENT_COUNT] = {0};
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    wchar_t exe_path[MAX_PATH], cmd[MAX_PATH + 32];
-    wchar_t *slash;
+    wchar_t exe_path[MAX_PATH], cmd[MAX_PATH + 112 + 21 * ASB_DISPLAY_EVENT_COUNT];
     DWORD session_id;
 
     AcquireSRWLockExclusive(&g_display_lock);
@@ -1701,16 +1867,23 @@ static void ensure_display_monitor(void)
     close_display_helper();
     if (session_id == 0xFFFFFFFF || session_id == 0) goto done;
 
-    GetModuleFileNameW(NULL, exe_path, MAX_PATH);
-    slash = wcsrchr(exe_path, L'\\');
-    if (slash) *(slash + 1) = L'\0';
-    wcscat_s(exe_path, MAX_PATH, L"appsandbox-displays.exe");
-    swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --watch-hyperv", exe_path);
-
-    if (GetFileAttributesW(exe_path) == INVALID_FILE_ATTRIBUTES) {
-        agent_log("Hyper-V display: %ls not found.", exe_path);
+    if (!display_helper_path(exe_path, ARRAYSIZE(exe_path))) {
+        agent_log("Hyper-V display helper not found.");
         goto done;
     }
+    int used = swprintf_s(cmd, ARRAYSIZE(cmd), L"\"%s\" --stop-event %lu", exe_path, GetCurrentProcessId());
+    if (used < 0) goto done;
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i) {
+        events[i] = CreateEventW(NULL, i < ASB_DISPLAY_HDR_DISABLE, FALSE, NULL);
+        if (!events[i]) goto done;
+        int length = swprintf_s(cmd + used, ARRAYSIZE(cmd) - used, L":%llu",
+                                (unsigned long long)(ULONG_PTR)events[i]);
+        if (length < 0) goto done;
+        used += length;
+    }
+    if (wcscat_s(cmd, ARRAYSIZE(cmd), asb_transport_is_ivshmem() ?
+        (g_display_monitor_enabled ? L" --metal-display-mode" : L" --metal-display-mode-only") :
+        (g_display_monitor_enabled ? L" --monitor-hdr" : L" --monitor-hdr-only"))) goto done;
 
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &cur_token)) {
         agent_log("Hyper-V display: OpenProcessToken failed (%lu).", GetLastError());
@@ -1740,13 +1913,52 @@ static void ensure_display_monitor(void)
         goto done;
     }
     g_display_process = pi.hProcess;
+    memcpy(g_display_events, events, sizeof(events));
+    ZeroMemory(events, sizeof(events));
     g_display_session = session_id;
     CloseHandle(pi.hThread);
     agent_log("Display monitor: spawned PID %lu in session %lu.", pi.dwProcessId, session_id);
 done:
+    for (UINT i = 0; i < ASB_DISPLAY_EVENT_COUNT; ++i)
+        if (events[i]) CloseHandle(events[i]);
     if (dup_token) CloseHandle(dup_token);
     if (cur_token) CloseHandle(cur_token);
     ReleaseSRWLockExclusive(&g_display_lock);
+}
+
+static int display_hdr_state(int requested)
+{
+    int state = -1;
+    AcquireSRWLockShared(&g_display_lock);
+    if (g_display_process && g_display_events[ASB_DISPLAY_HDR_ON] &&
+        WaitForSingleObject(g_display_process, 0) == WAIT_TIMEOUT) {
+        if (WaitForSingleObject(g_display_events[ASB_DISPLAY_HDR_ON], 0) == WAIT_OBJECT_0) state = 1;
+        else if (WaitForSingleObject(g_display_events[ASB_DISPLAY_HDR_OFF], 0) == WAIT_OBJECT_0) state = 0;
+        if (requested >= 0 && state >= 0 && requested != state &&
+            !SetEvent(g_display_events[requested ? ASB_DISPLAY_HDR_ENABLE : ASB_DISPLAY_HDR_DISABLE]))
+            state = -1;
+    }
+    ReleaseSRWLockShared(&g_display_lock);
+    return state;
+}
+
+static DWORD set_display_monitor_enabled(BOOL enabled)
+{
+    wchar_t path[MAX_PATH];
+    AcquireSRWLockExclusive(&g_display_lock);
+    DWORD result = display_helper_path(path, ARRAYSIZE(path)) ?
+        asb_display_settings_save(enabled) : ERROR_NOT_SUPPORTED;
+    if (result == ERROR_SUCCESS) {
+        BOOL changed = g_display_monitor_enabled != (enabled != FALSE);
+        g_display_monitor_enabled = enabled != FALSE;
+        if (changed) close_display_helper();
+    }
+    ReleaseSRWLockExclusive(&g_display_lock);
+    if (result == ERROR_SUCCESS) {
+        if (enabled) ensure_vdd_running();
+        ensure_display_monitor();
+    }
+    return (DWORD)result;
 }
 
 /* ---- IDD connect: respawn helpers in console session ---- */
@@ -1830,6 +2042,55 @@ static ULONG primary_nic_index(void)
     return index;
 }
 
+static DWORD send_sas(void)
+{
+    static const wchar_t policy[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+    HKEY key = NULL;
+    BOOL restore = FALSE;
+    DWORD session = WTSGetActiveConsoleSessionId();
+    DWORD value = 0, type = 0, size = sizeof(value);
+    DWORD result;
+    if (!g_send_sas) return ERROR_NOT_SUPPORTED;
+    if (!session || session == 0xFFFFFFFF) return ERROR_NO_SUCH_LOGON_SESSION;
+    result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, policy, 0,
+        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+    if (result != ERROR_SUCCESS) {
+        agent_log("SAS: opening the Windows software-SAS policy failed (%lu).", result);
+        return result;
+    }
+    result = RegQueryValueExW(key, L"SoftwareSASGeneration", NULL, &type, (BYTE *)&value, &size);
+    if (result == ERROR_FILE_NOT_FOUND) {
+        value = 1;
+        result = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD,
+                                (const BYTE *)&value, sizeof(value));
+        restore = result == ERROR_SUCCESS;
+    } else if (result == ERROR_SUCCESS &&
+        (type != REG_DWORD || size != sizeof(value) || (value != 1 && value != 3))) {
+        /* Fork: allow services instead of refusing (0 -> 1, 2 -> 3 keeps the ease-of-access bit). */
+        value = (type == REG_DWORD && size == sizeof(value)) ? value | 1 : 1;
+        result = RegSetValueExW(key, L"SoftwareSASGeneration", 0, REG_DWORD,
+                                (const BYTE *)&value, sizeof(value));
+    }
+    if (result != ERROR_SUCCESS) goto done;
+    g_send_sas(FALSE);
+    agent_log("SAS: requested for console session %lu.", session);
+done:
+    if (restore) {
+        size = sizeof(value);
+        if (RegQueryValueExW(key, L"SoftwareSASGeneration", NULL, &type,
+                            (BYTE *)&value, &size) == ERROR_SUCCESS &&
+            type == REG_DWORD && size == sizeof(value) && value == 1) {
+            DWORD cleanup = RegDeleteValueW(key, L"SoftwareSASGeneration");
+            if (cleanup != ERROR_SUCCESS) {
+                agent_log("SAS: policy restoration failed (%lu).", cleanup);
+                if (result == ERROR_SUCCESS) result = cleanup;
+            }
+        }
+    }
+    RegCloseKey(key);
+    return result;
+}
+
 static void handle_client(AsbConn *client)
 {
     char buf[256];
@@ -1838,6 +2099,7 @@ static void handle_client(AsbConn *client)
     DWORD device_check_interval = 20000; /* ms between VDD/Hyper-V device checks */
     DWORD last_heartbeat;
     DWORD last_device_check;
+    int last_hdr = -1;
 
     agent_log("Client connected.");
     g_client_sock = client;
@@ -1846,15 +2108,29 @@ static void handle_client(AsbConn *client)
     asb_set_timeout(client, 10000, 10000);
 
     /* Send hello */
-    if (send_line(client, "hello") <= 0) {
-        agent_log("Failed to send hello.");
+    if (send_line(client, "hello") <= 0 ||
+        send_line(client, "agent_version:v" ASB_AGENT_STRINGIZE(ASB_VERSION_SHORT)) <= 0 ||
+        send_line(client, ASB_FILES_CAPABILITY) <= 0 ||
+        send_line(client, "disk_resize:supported") <= 0) {
+        agent_log("Failed to send handshake.");
         asb_close(client);
         g_client_sock = NULL;
         return;
     }
 
+    if (asb_transport_is_ivshmem()) {
+        if (send_line(client, "gpu_query") <= 0) {
+            agent_log("Failed to request current GPU payload.");
+            asb_close(client);
+            g_client_sock = NULL;
+            return;
+        }
+    }
+
     /* Report IDD driver status to host (force: always send on connect so a reconnect re-syncs) */
     report_idd_status(client, 1);
+    report_display_monitor(client);
+    send_line(client, g_send_sas ? "sas:supported" : "sas:unsupported");
 
     /* Initial device checks */
     ensure_vdd_running();
@@ -1868,6 +2144,11 @@ static void handle_client(AsbConn *client)
         int ret;
         DWORD now;
 
+        int hdr = display_hdr_state(-1);
+        if (hdr != last_hdr) {
+            if (send_line(client, display_hdr_report(hdr)) <= 0) break;
+            last_hdr = hdr;
+        }
         ret = asb_poll(client, 1000);   /* 1s: 1=data, 0=timeout, <0=closed/error */
         if (ret < 0) break;
 
@@ -1902,6 +2183,7 @@ static void handle_client(AsbConn *client)
         /* Extract sequence tag (e.g. "42:ping" → tag="42:", cmd="ping") */
         {
             char *cmd = buf;
+            int hdr_requested;
             char tag[32] = {0};
             char *colon = strchr(buf, ':');
             if (colon && colon > buf && colon - buf < 16) {
@@ -1959,6 +2241,14 @@ static void handle_client(AsbConn *client)
         }
         else if (strcmp(cmd, "gpu_none") == 0) {
             agent_log("Host reports no GPU-PV assigned.");
+            if (asb_transport_is_ivshmem()) {
+                if (disable_metal_gpu_runtimes())
+                    send_line(client, "gpu_copy_done:0");
+                else {
+                    agent_log("GPU runtime deactivation failed (%lu).", GetLastError());
+                    send_line(client, "gpu_copy_error:runtime deactivation failed");
+                }
+            }
         }
         else if (strcmp(cmd, "ssh_enable") == 0) {
             handle_ssh_enable(client, tag);
@@ -2065,8 +2355,31 @@ static void handle_client(AsbConn *client)
         else if (strcmp(cmd, "idd_connect") == 0) {
             handle_idd_connect(client, tag);
         }
-        else if (strcmp(cmd, "send_sas") == 0) {
-            REPLY(send_sas() ? "ok" : "error:sas_failed");
+        else if (!strcmp(cmd, "sas")) {
+            DWORD result = send_sas();
+            if (result == ERROR_SUCCESS) REPLY("ok");
+            else {
+                char response[64];
+                agent_log("SAS: request failed (%lu).", result);
+                agent_log_to_host("Send Ctrl+Alt+Del failed (%lu).", result);
+                sprintf_s(response, sizeof(response), "error:sas:%lu", result);
+                REPLY(response);
+            }
+        }
+        else if (display_hdr_request(cmd, &hdr_requested)) {
+            int state = display_hdr_state(hdr_requested);
+            REPLY(state < 0 ? "error:display_hdr:unsupported" : "ok");
+        }
+        else if (!strcmp(cmd, "display_monitor:0") || !strcmp(cmd, "display_monitor:1")) {
+            DWORD result = set_display_monitor_enabled(cmd[16] == '1');
+            if (result == ERROR_SUCCESS && cmd[16] == '1') report_idd_status(client, 0);
+            report_display_monitor(client);
+            if (result == ERROR_SUCCESS) REPLY("ok");
+            else {
+                char response[64];
+                sprintf_s(response, sizeof(response), "error:display_monitor:%lu", result);
+                REPLY(response);
+            }
         }
         else {
             REPLY("error:unknown");
@@ -2076,17 +2389,14 @@ static void handle_client(AsbConn *client)
         }
     }
 
-    /* If GPU copy is still running, wait for it to finish */
-    if (g_gpu_copy.copying) {
+    if (g_gpu_copy.thread) {
+        InterlockedExchange(&g_gpu_copy.cancelled, TRUE);
         agent_log("Waiting for GPU copy thread to finish...");
-        /* Invalidate notify socket so it doesn't try to send on closed socket */
-        g_gpu_copy.notify_sock = NULL;
-        {
-            int wait;
-            for (wait = 0; wait < 10000 && g_gpu_copy.copying; wait += 500)
-                Sleep(500);
-        }
+        WaitForSingleObject(g_gpu_copy.thread, INFINITE);
+        CloseHandle(g_gpu_copy.thread);
+        g_gpu_copy.thread = NULL;
     }
+    g_gpu_copy.notify_sock = NULL;
 
     g_client_sock = NULL;
     asb_close(client);
@@ -2426,6 +2736,7 @@ static DWORD WINAPI service_ctrl_ex(DWORD ctrl, DWORD event_type, LPVOID event_d
     agent_log("service_ctrl received: %lu (event_type=%lu)", ctrl, event_type);
 
     if (ctrl == SERVICE_CONTROL_STOP || ctrl == SERVICE_CONTROL_SHUTDOWN) {
+        InterlockedExchange(&g_gpu_copy.cancelled, TRUE);
         if (ctrl == SERVICE_CONTROL_SHUTDOWN)
             g_os_shutting_down = TRUE;
 
@@ -2474,9 +2785,102 @@ static DWORD WINAPI service_ctrl_ex(DWORD ctrl, DWORD event_type, LPVOID event_d
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+typedef struct { AsbConn *connection;HANDLE stop; } FilesConnection;
+static volatile LONG files_workers;
+
+static int files_cancelled(void *context)
+{
+    return WaitForSingleObject(((FilesConnection *)context)->stop,0)==WAIT_OBJECT_0;
+}
+
+static int files_scan_cancelled(void *context)
+{
+    FilesConnection *c=context;
+    return files_cancelled(c) || asb_poll(c->connection,0)!=0;
+}
+
+static int files_read(void *context,void *buffer,size_t size)
+{
+    FilesConnection *c=context;unsigned char *p=buffer;
+    ULONGLONG deadline=GetTickCount64()+120000;
+    while (size && !files_cancelled(c)) {
+        int ready=asb_poll(c->connection,1000);
+        if (ready<0) return ASB_FILES_PIPE;
+        if (!ready) { if (GetTickCount64()>=deadline) return ASB_FILES_TIMEOUT;continue; }
+        int n=asb_recv(c->connection,p,(int)min(size,1024u*1024u));
+        if (n<=0) return ASB_FILES_PIPE;
+        p+=n;size-=(size_t)n;
+        deadline=GetTickCount64()+120000;
+    }
+    return size?ASB_FILES_CANCELLED:0;
+}
+
+static int files_write(void *context,const void *buffer,size_t size)
+{
+    FilesConnection *c=context;const unsigned char *p=buffer;
+    while (size && !files_cancelled(c)) {
+        int n=asb_send(c->connection,p,(int)min(size,1024u*1024u));
+        if (n<=0) return ASB_FILES_PIPE;
+        p+=n;size-=(size_t)n;
+    }
+    return size?ASB_FILES_CANCELLED:0;
+}
+
+static DWORD WINAPI files_worker(LPVOID parameter)
+{
+    FilesConnection *context=parameter;
+    AsbFilesStream stream={context,files_read,files_write,files_cancelled,NULL};
+    HANDLE token=NULL;char home[ASB_FILES_PATH_MAX];wchar_t path[ASB_FILES_PATH_MAX];DWORD length=ARRAYSIZE(path);
+    if (WTSQueryUserToken(WTSGetActiveConsoleSessionId(),&token) &&
+        GetUserProfileDirectoryW(token,path,&length) &&
+        WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path,-1,home,sizeof(home),NULL,NULL) &&
+        ImpersonateLoggedOnUser(token)) {
+        asb_files_serve(&stream,home,files_scan_cancelled);
+        RevertToSelf();
+    } else asb_files_serve(&stream,NULL,files_scan_cancelled);
+    if (token) CloseHandle(token);
+    asb_close(context->connection);CloseHandle(context->stop);free(context);
+    InterlockedDecrement(&files_workers);return 0;
+}
+
+static DWORD WINAPI files_thread(LPVOID parameter)
+{
+    HANDLE stop=parameter;
+    while (WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+        AsbListener *listener=asb_listen(ASB_CH_FILES);
+        if (!listener) {
+            agent_log("asb_listen(ASB_CH_FILES) failed, retrying in 3s");
+            if (WaitForSingleObject(stop,3000)==WAIT_OBJECT_0) break;
+            continue;
+        }
+        while (WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
+            if (InterlockedCompareExchange(&files_workers,0,0)>=(LONG)ASB_FILES_MAX_CONNECTIONS) {
+                if (WaitForSingleObject(stop,100)==WAIT_OBJECT_0) break;
+                continue;
+            }
+            AsbConn *connection=asb_accept(listener,1000);if (!connection) continue;
+            asb_set_timeout(connection,120000,120000);
+            FilesConnection *context=calloc(1,sizeof(*context));
+            if (context && DuplicateHandle(GetCurrentProcess(),stop,GetCurrentProcess(),&context->stop,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+                context->connection=connection;InterlockedIncrement(&files_workers);
+                HANDLE worker=CreateThread(NULL,0,files_worker,context,0,NULL);
+                if (worker) { CloseHandle(worker);continue; }
+                InterlockedDecrement(&files_workers);CloseHandle(context->stop);
+            }
+            free(context);
+            asb_close(connection);
+        }
+        asb_close_listener(listener);
+    }
+    CloseHandle(stop);return 0;
+}
+
 static void WINAPI service_main(DWORD argc, LPSTR *argv)
 {
     HANDLE thread;
+    HANDLE file_stop=NULL,file_thread=NULL;
+    BOOL listener_stopped = TRUE;
+    g_display_monitor_enabled = asb_display_settings_enabled();
 
     (void)argc; (void)argv;
 
@@ -2497,8 +2901,17 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     /* Wire p9copy logging into agent_log */
     p9_set_log(p9copy_log);
 
+    g_sas_module = LoadLibraryExW(L"sas.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (g_sas_module) g_send_sas = (void (WINAPI *)(BOOL))GetProcAddress(g_sas_module, "SendSAS");
+    disable_hyperv_adapter();
+
     /* Start listener on a worker thread */
+    asb_transport_init();
     thread = CreateThread(NULL, 0, listener_thread, NULL, 0, NULL);
+    if (DuplicateHandle(GetCurrentProcess(),g_stop_event,GetCurrentProcess(),&file_stop,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+        file_thread=CreateThread(NULL,0,files_thread,file_stop,0,NULL);
+        if (!file_thread) CloseHandle(file_stop);
+    }
 
     /* Start input helper monitor (spawns/respawns in console session as SYSTEM) */
     start_input_monitor();
@@ -2519,6 +2932,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     ensure_vdd_running();
 
     ensure_display_monitor();
+    grow_system_volume();
 
     /* Wait until stop is signaled */
     WaitForSingleObject(g_stop_event, INFINITE);
@@ -2526,6 +2940,7 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     stop_display_monitor();
 
     /* Clean up */
+    InterlockedExchange(&g_gpu_copy.cancelled, TRUE);
     agent_log("Stop event signaled, cleaning up...");
     agent_log("Stopping SSH proxy...");
     stop_ssh_proxy();
@@ -2545,16 +2960,25 @@ static void WINAPI service_main(DWORD argc, LPSTR *argv)
     /* The control listener is owned by listener_thread (asb_close_listener); its accept loop
        polls g_stop_event every 1s and exits on its own. Nothing socket-level to close here. */
     if (thread) {
+        DWORD result;
         agent_log("Waiting for listener thread...");
-        WaitForSingleObject(thread, 5000);
+        result = WaitForSingleObject(thread, INFINITE);
+        if (result != WAIT_OBJECT_0) {
+            agent_log("Listener thread join failed (%lu, error %lu).", result, GetLastError());
+            return;
+        }
         CloseHandle(thread);
         agent_log("Listener thread exited.");
     }
+    if (file_thread) CloseHandle(file_thread);
     CloseHandle(g_stop_event);
     DeleteCriticalSection(&g_clip_proc_cs);
     DeleteCriticalSection(&g_send_cs);
 
     agent_log("Service stopped.");
+    g_send_sas = NULL;
+    if (g_sas_module) FreeLibrary(g_sas_module);
+    g_sas_module = NULL;
     set_service_status(SERVICE_STOPPED, 0);
 }
 
@@ -2658,12 +3082,18 @@ static int remove_service(void)
 
 int main(int argc, char *argv[])
 {
+    if (argc == 2 && strcmp(argv[1], "--display-status") == 0) {
+        AsbVddStatus status = query_vdd_status();
+        printf("{\"state\":\"%s\",\"devnodeStatus\":%lu,\"problem\":%lu,\"queryError\":%lu}\n",
+               status.state, status.flags, status.problem, status.error);
+        return !strcmp(status.state, "unknown") ? 1 : 0;
+    }
     if (argc > 1) {
         if (strcmp(argv[1], "--install") == 0)
             return install_service();
         if (strcmp(argv[1], "--remove") == 0)
             return remove_service();
-        printf("Usage: appsandbox-agent.exe [--install | --remove]\n");
+        printf("Usage: appsandbox-agent.exe [--install | --remove | --display-status]\n");
         return 1;
     }
 

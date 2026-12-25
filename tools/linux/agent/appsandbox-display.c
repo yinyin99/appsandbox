@@ -17,6 +17,7 @@
  * then rect_cnt RECT(int32 ltrb), then u32 data_size, then BGRA bytes).
  */
 
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,23 +95,7 @@ static void agent_log(const char *fmt, ...)
 
 static int vsock_listen(unsigned port)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { agent_log("socket: %s", strerror(errno)); return -1; }
-
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        agent_log("bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, port==ASB_CH_SCREENSHOT?8:1) < 0) {
-        agent_log("listen: %s", strerror(errno));
-        close(s); return -1;
-    }
-    return s;
+    return asb_posix_listen((int)port);
 }
 
 static ssize_t send_all(int fd, const void *buf, size_t len)
@@ -133,7 +118,6 @@ static ssize_t send_all(int fd, const void *buf, size_t len)
 
 struct capture_ctx {
     int fd;
-    uint32_t fb_id_last;
     uint32_t width;
     uint32_t height;
     uint32_t stride;
@@ -149,7 +133,6 @@ static void drm_release_fb(struct capture_ctx *c)
         c->mem = NULL; c->mem_size = 0;
     }
     if (c->dma_fd >= 0) { close(c->dma_fd); c->dma_fd = -1; }
-    c->fb_id_last = 0;
     c->width = c->height = c->stride = 0;
 }
 
@@ -169,8 +152,6 @@ static void drm_free_fb(int fd, drmModeFB2 *fb)
     drmModeFreeFB2(fb);
 }
 
-/* Find the active primary-plane framebuffer and map it for read.
- * Re-maps only when the fb_id changes (compositor flipped to a new buffer). */
 static int drm_acquire_fb(struct capture_ctx *c)
 {
     int rc = -1;
@@ -209,15 +190,7 @@ static int drm_acquire_fb(struct capture_ctx *c)
             }
         }
 
-        /* Same fb as last frame? Reuse the existing mapping. */
-        if (p->fb_id == c->fb_id_last && c->mem) {
-            drmModeFreePlane(p);
-            rc = 0;
-            goto out;
-        }
-
-        uint32_t fb_id = p->fb_id;
-        drmModeFB2 *fb2 = drmModeGetFB2(c->fd, fb_id);
+        drmModeFB2 *fb2 = drmModeGetFB2(c->fd, p->fb_id);
         drmModeFreePlane(p);
         if (!fb2) continue;
 
@@ -243,6 +216,14 @@ static int drm_acquire_fb(struct capture_ctx *c)
             continue;
         }
         drm_free_fb(c->fd, fb2);
+        struct stat current, previous;
+        if (c->mem && c->width == width && c->height == height && c->stride == pitch &&
+            fstat(dma_fd, &current) == 0 && fstat(c->dma_fd, &previous) == 0 &&
+            current.st_dev == previous.st_dev && current.st_ino == previous.st_ino) {
+            close(dma_fd);
+            rc = 0;
+            goto out;
+        }
         size_t size = (size_t)pitch * height;
         void *m = mmap(NULL, size, PROT_READ, MAP_SHARED, dma_fd, 0);
         if (m == MAP_FAILED) {
@@ -251,7 +232,6 @@ static int drm_acquire_fb(struct capture_ctx *c)
         }
 
         drm_release_fb(c);
-        c->fb_id_last = fb_id;
         c->width  = width;
         c->height = height;
         c->stride = pitch;
@@ -294,6 +274,7 @@ static uint32_t screenshot_capture_frame(void *context,const AsbScreenshotReques
         uint64_t sequence=0;
         int shared=0;
         int result=display_gpu_capture_poll(capture->gpu,&pixels,&width,&height,&stride,&sequence,&shared);
+        int gpu_frame=result==1;
         if (result<0) { error=21;break; }
         if (result==2) {
             if (drm_acquire_fb(&capture->cpu)==0) {
@@ -309,6 +290,7 @@ static uint32_t screenshot_capture_frame(void *context,const AsbScreenshotReques
             if (!display_gpu_capture_valid(capture->gpu)) {
                 free(copy);display_gpu_capture_begin(capture->gpu);continue;
             }
+            if (gpu_frame) display_gpu_capture_convert(capture->gpu,copy,width,height);
             reply->frame_seq=sequence;
             reply->capture_time_ms=screenshot_time();reply->flags=shared?ASB_SCREENSHOT_GPU_SHARED:0;
             *output=copy;error=0;break;
@@ -727,24 +709,6 @@ have_card:
     return ctx.fd;
 }
 
-static void capture_size(int fd, uint32_t *width, uint32_t *height)
-{
-    *width = *height = 0;
-    drmModeRes *resources = drmModeGetResources(fd);
-    if (!resources) return;
-    for (int i = 0; i < resources->count_crtcs; ++i) {
-        drmModeCrtc *crtc = drmModeGetCrtc(fd, resources->crtcs[i]);
-        if (!crtc) continue;
-        if (crtc->mode_valid && crtc->buffer_id) {
-            *width = crtc->width;
-            *height = crtc->height;
-        }
-        drmModeFreeCrtc(crtc);
-        if (*width && *height) break;
-    }
-    drmModeFreeResources(resources);
-}
-
 struct display_config {
     int supported;
     struct drm_asb_display_config current, fallback, previous;
@@ -801,7 +765,7 @@ static int display_config_expire(int fd, struct display_config *config, int clie
     }
     if (config->resize_until && now >= config->resize_until) {
         agent_log("display resize timed out; restoring previous mode");
-        config->previous.flags = ASB_DRM_DISPLAY_SHARED;
+        config->previous.flags &= ~ASB_DRM_DISPLAY_MATCH_WINDOW;
         display_config_set(fd, config, config->previous);
         config->resize_until = 0;
         config->request.status = ETIMEDOUT;
@@ -820,13 +784,12 @@ static int display_resize(int fd, int client_fd, struct display_config *config,
     reply.status = EINVAL;
     if (supported && request->session == session && request->slot <= DISPLAY_SIZE_WINDOW &&
         (!request->handle || (config->current.refresh &&
-         request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_REFRESH)) &&
-        request->width >= 64 && request->height >= 64 &&
-        request->width <= DISPLAY_MAX_WIDTH && request->height <= DISPLAY_MAX_HEIGHT &&
-        (request->slot == DISPLAY_SIZE_GUEST ||
-         (request->width >= DISPLAY_MIN_WIDTH && request->height >= DISPLAY_MIN_HEIGHT))) {
+         request->handle >= DISPLAY_MIN_REFRESH && request->handle <= DISPLAY_MAX_WINDOWS_REFRESH)) &&
+        request->width >= DISPLAY_MIN_DIMENSION && request->height >= DISPLAY_MIN_DIMENSION &&
+        request->width <= DISPLAY_MAX_WIDTH && request->height <= DISPLAY_MAX_HEIGHT) {
         struct drm_asb_display_config next = {
-            .flags = ASB_DRM_DISPLAY_SHARED, .width = width, .height = height,
+            .flags = ASB_DRM_DISPLAY_SHARED | (config->current.flags & ASB_DRM_DISPLAY_HDR),
+            .width = width, .height = height,
             .refresh = config->current.refresh ?
                 (request->slot == DISPLAY_SIZE_WINDOW && request->handle ? (uint32_t)request->handle : 60) : 0,
         };
@@ -898,33 +861,34 @@ static void capture_loop(int client_fd, int drm_fd, struct display_gpu **gpu,
             } else if (query.type != DISPLAY_GPU_QUERY) {
                 break;
             } else if (!*gpu || display_gpu_active(*gpu)) {
-                capture_size(ctx.fd, &width, &height);
-                if (*gpu && (!width || !height)) {
+                resize = config->supported && (query.reserved & DISPLAY_GPU_CAP_RESIZE);
+                uint32_t size_mode = resize && (config->current.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
+                    ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
+                int result = display_gpu_connect(*gpu, client_fd, &query, &width, &height, resize, size_mode,
+                                             config->current.refresh);
+                if (result == -2) {
                     struct pollfd wait = {.fd = display_gpu_event(*gpu), .events = POLLIN};
                     poll(&wait, 1, 16);
                     continue;
                 }
-                resize = config->supported && (query.reserved & DISPLAY_GPU_CAP_RESIZE);
-                uint32_t size_mode = resize && (config->current.flags & ASB_DRM_DISPLAY_MATCH_WINDOW)
-                    ? DISPLAY_SIZE_WINDOW : DISPLAY_SIZE_GUEST;
-                shared = display_gpu_connect(*gpu, client_fd, &query, width, height, resize, size_mode,
-                                             config->current.refresh);
-                if (shared < 0) {
-                    shared = 0;
+                if (result < 0) {
                     display_config_fallback(drm_fd, config);
                     break;
                 }
+                shared = result;
                 session = query.session;
                 queried = 1;
                 query_bytes = 0;
                 agent_log("display transport: %s", shared ? "shared GPU textures" : "socket frames");
                 if (shared) {
                     struct drm_asb_display_config mode = config->current;
+                    mode.flags &= ~ASB_DRM_DISPLAY_HDR;
                     if (size_mode == DISPLAY_SIZE_GUEST && mode.flags != ASB_DRM_DISPLAY_SHARED) {
                         mode.flags = ASB_DRM_DISPLAY_SHARED;
                         mode.width = width;
                         mode.height = height;
                     }
+                    if (display_gpu_hdr_ready(*gpu)) mode.flags |= ASB_DRM_DISPLAY_HDR;
                     if (display_config_set(drm_fd, config, mode) < 0) break;
                     if (resize && display_resize_failed(client_fd, session, config) < 0) break;
                     drm_release_fb(&ctx);
@@ -1022,6 +986,11 @@ static int display_session(int argc, char **argv)
         unsetenv("GALLIUM_DRIVER");
         unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
         unsetenv("VK_DRIVER_FILES");
+        const char *va_driver = getenv("LIBVA_DRIVER_NAME");
+        if (va_driver && strcmp(va_driver, "d3d12") == 0) {
+            unsetenv("LIBVA_DRIVER_NAME");
+            unsetenv("LIBVA_DRIVERS_PATH");
+        }
         setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
     }
     agent_log("starting compositor with %s rendering", accelerated ? "GPU" : "software");
@@ -1112,15 +1081,13 @@ int main(int argc, char **argv)
         struct pollfd pending[]={{.fd=srv,.events=POLLIN},
             {.fd=display_gpu_capture_event(capture.gpu),.events=POLLIN}};
         if (poll(pending,2,1000)<=0 || !(pending[0].revents&POLLIN)) continue;
-        struct sockaddr_vm peer;
-        socklen_t plen = sizeof(peer);
-        int c = accept(srv, (struct sockaddr *)&peer, &plen);
+        int c = accept(srv, NULL, NULL);
         if (c < 0) {
             if (errno == EINTR) continue;
             agent_log("accept: %s", strerror(errno));
             break;
         }
-        agent_log("client connected (cid=%u)", peer.svm_cid);
+        agent_log("client connected");
         struct timeval timeout = {.tv_sec = 2};
         setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
         capture_loop(c, drm_fd, &gpu, &config,&capture);

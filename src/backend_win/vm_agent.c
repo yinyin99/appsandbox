@@ -1,9 +1,13 @@
 #include <winsock2.h>
 #include "vm_agent.h"
+#include "agent_version.h"
+#include "../core/protocol.h"
 #include "asb_events.h"
+#include "file_transfer.h"
 #include "vm_ssh_proxy.h"
 #include "asb_core.h"
 #include "hcn_network.h"
+#include "gpu_delivery.h"
 #include "ui.h"
 #include <stdio.h>
 
@@ -50,11 +54,15 @@ typedef struct AgentConn {
     SOCKET         sock;
     volatile BOOL  stop;
     /* Command synchronization */
-    volatile BOOL  cmd_pending;
+    SRWLOCK        cmd_lock;
+    volatile LONG  cmd_pending;
+    volatile LONG  shutdown_pending;
     HANDLE         cmd_done;     /* Event: signaled when response is ready */
     char           cmd[64];
     char           rsp[256];
     unsigned int   cmd_seq;      /* Monotonic sequence ID for tagged commands */
+    GpuShimDelivery shim_delivery;
+    wchar_t        disk[MAX_PATH];
 } AgentConn;
 
 #define MAX_AGENTS 16
@@ -79,7 +87,9 @@ static AgentConn *alloc_conn(VmInstance *vm)
         if (g_conns[i].vm_id == 0) {
             memset(&g_conns[i], 0, sizeof(AgentConn));
             g_conns[i].vm_id = vm->unique_id;
+            wcscpy_s(g_conns[i].disk, MAX_PATH, vm->vhdx_path);
             g_conns[i].sock = INVALID_SOCKET;
+            InitializeSRWLock(&g_conns[i].cmd_lock);
             g_conns[i].cmd_done = CreateEventW(NULL, FALSE, FALSE, NULL);
             return &g_conns[i];
         }
@@ -112,12 +122,13 @@ static int recv_line(SOCKET s, char *buf, int buf_size)
     return pos;
 }
 
-static int send_line(SOCKET s, const char *msg)
+static int send_line(SOCKET s, const char *msg, BOOL require_complete)
 {
     int len = (int)strlen(msg);
     int n;
     n = send(s, msg, len, 0);
     if (n <= 0) return n;
+    if (require_complete && n != len) return SOCKET_ERROR;
     n = send(s, "\n", 1, 0);
     return n;
 }
@@ -217,8 +228,44 @@ static void vm_agent_send_deploy_key(SOCKET s, VmInstance *vm)
         return;
     WideCharToMultiByte(CP_UTF8, 0, vm->ssh_pubkey, -1, pubkey_a, sizeof(pubkey_a), NULL, NULL);
     sprintf_s(cmd, sizeof(cmd), "ssh_deploy_key %s", pubkey_a);
-    send_line(s, cmd);
+    send_line(s, cmd, FALSE);
     ui_log(L"Requested SSH key deploy for \"%s\".", vm->name);
+}
+
+static BOOL send_gpu_shares(AgentConn *conn, SOCKET s, const VmInstance *vm)
+{
+    char header[64];
+    int i, shim_index = -1;
+    if (conn->shim_delivery.requested) return TRUE;
+    if (vm->gpu_mode == 0 || vm->gpu_shares.count == 0) {
+        send_line(s, "gpu_none", FALSE);
+        return TRUE;
+    }
+
+    for (i = 0; i < vm->gpu_shares.count; i++) {
+        if (!_wcsicmp(vm->gpu_shares.shares[i].share_name, L"AppSandbox.Nvidia")) {
+            shim_index = i;
+            break;
+        }
+    }
+    sprintf_s(header, sizeof(header), "gpu_query_response:%d", vm->gpu_shares.count);
+    if (send_line(s, header, shim_index >= 0) <= 0 && shim_index >= 0) return FALSE;
+    for (i = 0; i < vm->gpu_shares.count; i++) {
+        wchar_t filter[4096];
+        char line[8192], share_a[128], dest_a[512], filter_a[4096];
+        const GpuDriverShare *share = &vm->gpu_shares.shares[i];
+        const wchar_t *files = share->file_filter;
+        if (i == shim_index)
+            files = gpu_shim_delivery_filter(vm->unique_id, conn->disk, share, filter, &conn->shim_delivery);
+        if (!WideCharToMultiByte(CP_UTF8, 0, share->share_name, -1, share_a, sizeof(share_a), NULL, NULL) ||
+            !WideCharToMultiByte(CP_UTF8, 0, share->guest_path, -1, dest_a, sizeof(dest_a), NULL, NULL) ||
+            !WideCharToMultiByte(CP_UTF8, 0, files, -1, filter_a, sizeof(filter_a), NULL, NULL) ||
+            sprintf_s(line, sizeof(line), "%s|%s|%s", share_a, dest_a, filter_a) < 0)
+            return FALSE;
+        if (send_line(s, line, i == shim_index) <= 0 && shim_index >= 0) return FALSE;
+    }
+    ui_log(L"Sent %d GPU share(s) to agent for \"%s\".", vm->gpu_shares.count, vm->name);
+    return TRUE;
 }
 
 /* Process an untagged (async) message from the agent.
@@ -226,8 +273,9 @@ static void vm_agent_send_deploy_key(SOCKET s, VmInstance *vm)
             2 = service_stopping (caller should break and let the reconnect
                 loop retry - SCM restarts the service on failure, so we must
                 keep trying to reconnect). */
-static int process_async_message(VmInstance *vm, SOCKET s, const char *buf)
+static int process_async_message(AgentConn *conn, VmInstance *vm, SOCKET s, const char *buf)
 {
+    int hdr;
     if (strcmp(buf, "heartbeat") == 0) {
         vm->last_heartbeat = GetTickCount64();
     } else if (strcmp(buf, "os_shutdown") == 0) {
@@ -244,8 +292,15 @@ static int process_async_message(VmInstance *vm, SOCKET s, const char *buf)
     } else if (strncmp(buf, "gpu_copy_progress:", 18) == 0) {
         ui_log(L"GPU copy progress for \"%s\": %S", vm->name, buf + 18);
     } else if (strncmp(buf, "gpu_copy_done:", 14) == 0) {
+        if (conn->shim_delivery.requested) {
+            DWORD copied;
+            if (sscanf_s(buf + 14, "%lu", &copied) == 1)
+                gpu_confirm_shim_delivery(&conn->shim_delivery, copied);
+            conn->shim_delivery.requested = 0;
+        }
         ui_log(L"GPU copy complete for \"%s\" (%S files).", vm->name, buf + 14);
     } else if (strncmp(buf, "gpu_copy_error:", 15) == 0) {
+        conn->shim_delivery.requested = 0;
         ui_log(L"GPU copy error for \"%s\": %S", vm->name, buf + 15);
     } else if (strncmp(buf, "gpu_device_status:", 18) == 0) {
         ui_log(L"[%s] GPU: %S", vm->name, buf + 18);
@@ -253,6 +308,30 @@ static int process_async_message(VmInstance *vm, SOCKET s, const char *buf)
         ui_log(L"[%s] GPU device recovered successfully.", vm->name);
     } else if (strncmp(buf, "gpu_device_failed:", 18) == 0) {
         ui_log(L"[%s] GPU device still failing (problem %S).", vm->name, buf + 18);
+    } else if (strncmp(buf, "sas:", 4) == 0) {
+        InterlockedExchange(&vm->sas_supported, !strcmp(buf + 4, "supported"));
+        asb_events_changed();
+    } else if (strcmp(buf, "disk_resize:supported") == 0) {
+        BOOL changed = !InterlockedExchange(&vm->disk_resize_supported, TRUE);
+        if (changed || vm->state_save_pending) vm_save_state_json(vm);
+        if (changed) asb_events_changed();
+    } else if (strncmp(buf, "agent_version:", sizeof("agent_version:") - 1) == 0) {
+        uint32_t version = asb_agent_version_parse(buf + sizeof("agent_version:") - 1);
+        if (version) {
+            BOOL changed = InterlockedExchange(&vm->agent_version, (LONG)version) != (LONG)version;
+            if (changed || vm->state_save_pending) vm_save_state_json(vm);
+            if (changed) asb_events_changed();
+        }
+    } else if (strcmp(buf, ASB_FILES_CAPABILITY) == 0) {
+        if (asb_file_set_supported(vm->unique_id, &vm->runtime_id, TRUE)) asb_events_changed();
+    } else if (display_hdr_parse(buf, &hdr)) {
+        InterlockedExchange(&vm->display_hdr_state, hdr + 1);
+        asb_events_changed();
+    } else if (!strncmp(buf, "display_monitor:", 16)) {
+        const char *value = buf + 16;
+        LONG state = !strcmp(value, "enabled") ? 1 : !strcmp(value, "disabled") ? 2 : 0;
+        InterlockedExchange(&vm->display_monitor_state, state);
+        asb_events_changed();
     } else if (strncmp(buf, "idd_status:", 11) == 0) {
         /* Latch display readiness from the guest's own driver-state report
            ("running" via devcon). This is the non-destructive readiness
@@ -276,28 +355,7 @@ static int process_async_message(VmInstance *vm, SOCKET s, const char *buf)
     } else if (strncmp(buf, "log:", 4) == 0) {
         ui_log(L"[%s] %S", vm->name, buf + 4);
     } else if (strcmp(buf, "gpu_query") == 0) {
-        if (vm->gpu_mode != 0 && vm->gpu_shares.count > 0) {
-            char header[64];
-            int gi;
-            sprintf_s(header, sizeof(header), "gpu_query_response:%d",
-                      vm->gpu_shares.count);
-            send_line(s, header);
-            for (gi = 0; gi < vm->gpu_shares.count; gi++) {
-                const GpuDriverShare *ds = &vm->gpu_shares.shares[gi];
-                char line[8192];
-                char share_a[128], dest_a[512], filter_a[4096];
-                WideCharToMultiByte(CP_UTF8, 0, ds->share_name, -1,
-                                    share_a, sizeof(share_a), NULL, NULL);
-                WideCharToMultiByte(CP_UTF8, 0, ds->guest_path, -1,
-                                    dest_a, sizeof(dest_a), NULL, NULL);
-                WideCharToMultiByte(CP_UTF8, 0, ds->file_filter, -1,
-                                    filter_a, sizeof(filter_a), NULL, NULL);
-                sprintf_s(line, sizeof(line), "%s|%s|%s", share_a, dest_a, filter_a);
-                send_line(s, line);
-            }
-        } else {
-            send_line(s, "gpu_none");
-        }
+        if (!send_gpu_shares(conn, s, vm)) shutdown(s, SD_BOTH);
     } else if (strcmp(buf, "ssh_ready") == 0) {
         vm->ssh_state = 2;
         vm_ssh_proxy_start(vm);
@@ -326,19 +384,19 @@ static int process_async_message(VmInstance *vm, SOCKET s, const char *buf)
 /* Send a tagged command and wait for the tagged response.
    Processes any interleaved async messages while waiting.
    Returns: response length on success, 0 on close, -1 on error. */
-static int send_tagged_cmd(SOCKET s, VmInstance *vm, unsigned int *seq,
+static int send_tagged_cmd(SOCKET s, AgentConn *conn, VmInstance *vm,
                            const char *cmd, char *rsp, int rsp_size)
 {
     char tagged[512];
     char prefix[32];
     int pfx_len, n;
 
-    (*seq)++;
-    sprintf_s(tagged, sizeof(tagged), "%u:%s", *seq, cmd);
-    sprintf_s(prefix, sizeof(prefix), "%u:", *seq);
+    conn->cmd_seq++;
+    sprintf_s(tagged, sizeof(tagged), "%u:%s", conn->cmd_seq, cmd);
+    sprintf_s(prefix, sizeof(prefix), "%u:", conn->cmd_seq);
     pfx_len = (int)strlen(prefix);
 
-    if (send_line(s, tagged) <= 0) return -1;
+    if (send_line(s, tagged, FALSE) <= 0) return -1;
 
     for (;;) {
         n = recv_line(s, rsp, rsp_size);
@@ -351,7 +409,7 @@ static int send_tagged_cmd(SOCKET s, VmInstance *vm, unsigned int *seq,
         }
 
         /* Untagged = async message, process inline */
-        process_async_message(vm, s, rsp);
+        process_async_message(conn, vm, s, rsp);
     }
 }
 
@@ -391,7 +449,14 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             continue;
         }
 
+        BOOL state_changed = InterlockedExchange(&vm->agent_version, 0) != 0;
+        if (InterlockedExchange(&vm->disk_resize_supported, FALSE)) state_changed = TRUE;
+        conn->shim_delivery.requested = 0;
+        asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
+        InterlockedExchange(&vm->display_hdr_state, 0);
+        InterlockedExchange(&vm->display_monitor_state, 0);
         vm->agent_online = TRUE;
+        InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;   /* re-evaluated by the agent's idd_status, sent right after hello */
         vm->shutdown_requested = FALSE;
         vm->last_heartbeat = GetTickCount64();
@@ -400,9 +465,10 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         /* Mark install complete on first agent connection */
         if (!vm->install_complete && !vm->is_template) {
             vm->install_complete = TRUE;
-            vm_save_state_json(vm->vhdx_path, TRUE);
+            state_changed = TRUE;
             ui_log(L"Install complete for \"%s\".", vm->name);
         }
+        if (state_changed || vm->state_save_pending) vm_save_state_json(vm);
 
         /* Send NAT IP to agent (only for NAT mode). Gateway is the chosen
            subnet's .1; prefix length is always /24 for our NAT. */
@@ -410,44 +476,16 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             char ip_cmd[64];
             sprintf_s(ip_cmd, sizeof(ip_cmd), "set_ip:%s/24:%s.1",
                        vm->nat_ip, hcn_nat_subnet_base());
-            n = send_tagged_cmd(s, vm, &conn->cmd_seq, ip_cmd, buf, sizeof(buf));
+            n = send_tagged_cmd(s, conn, vm, ip_cmd, buf, sizeof(buf));
             if (n <= 0) goto disconnected;
             ui_log(L"NAT IP config for \"%s\": %S", vm->name, buf);
         }
 
-        /* Send GPU share info to agent (if GPU-PV is assigned).
-           Fire-and-forget - no response expected, so no tagging needed. */
-        if (vm->gpu_mode != 0 && vm->gpu_shares.count > 0) {
-            char header[64];
-            int gi;
-            sprintf_s(header, sizeof(header), "gpu_query_response:%d",
-                      vm->gpu_shares.count);
-            send_line(s, header);
-            for (gi = 0; gi < vm->gpu_shares.count; gi++) {
-                const GpuDriverShare *ds = &vm->gpu_shares.shares[gi];
-                char line[8192];
-                char share_a[128], dest_a[512], filter_a[4096];
-
-                WideCharToMultiByte(CP_UTF8, 0, ds->share_name, -1,
-                                    share_a, sizeof(share_a), NULL, NULL);
-                WideCharToMultiByte(CP_UTF8, 0, ds->guest_path, -1,
-                                    dest_a, sizeof(dest_a), NULL, NULL);
-                WideCharToMultiByte(CP_UTF8, 0, ds->file_filter, -1,
-                                    filter_a, sizeof(filter_a), NULL, NULL);
-
-                sprintf_s(line, sizeof(line), "%s|%s|%s",
-                          share_a, dest_a, filter_a);
-                send_line(s, line);
-            }
-            ui_log(L"Sent %d GPU share(s) to agent for \"%s\".",
-                   vm->gpu_shares.count, vm->name);
-        } else {
-            send_line(s, "gpu_none");
-        }
+        if (!send_gpu_shares(conn, s, vm)) goto disconnected;
 
         /* Request SSH install/enable if configured */
         if (vm->ssh_enabled) {
-            n = send_tagged_cmd(s, vm, &conn->cmd_seq, "ssh_enable", buf, sizeof(buf));
+            n = send_tagged_cmd(s, conn, vm, "ssh_enable", buf, sizeof(buf));
             if (n <= 0) goto disconnected;
             if (strcmp(buf, "ssh_ready") == 0) {
                 vm->ssh_state = 2;
@@ -473,37 +511,17 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             int ret;
 
             /* Check for pending command first */
-            if (conn->cmd_pending) {
-                char tagged[512];
-                conn->cmd_seq++;
-                sprintf_s(tagged, sizeof(tagged), "%u:%s", conn->cmd_seq, conn->cmd);
-                if (send_line(s, tagged) <= 0) break;
-                /* Read lines until we get our tagged response */
-                for (;;) {
-                    n = recv_line(s, conn->rsp, sizeof(conn->rsp));
-                    if (n <= 0) {
-                        conn->rsp[0] = '\0';
-                        conn->cmd_pending = FALSE;
-                        SetEvent(conn->cmd_done);
-                        goto disconnected;
-                    }
-                    /* Check for our sequence tag */
-                    {
-                        char prefix[32];
-                        int pfx_len;
-                        sprintf_s(prefix, sizeof(prefix), "%u:", conn->cmd_seq);
-                        pfx_len = (int)strlen(prefix);
-                        if (strncmp(conn->rsp, prefix, pfx_len) == 0) {
-                            /* Tagged response - strip prefix */
-                            memmove(conn->rsp, conn->rsp + pfx_len, strlen(conn->rsp + pfx_len) + 1);
-                            break;
-                        }
-                    }
-                    /* Untagged = async message, process inline */
-                    process_async_message(vm, s, conn->rsp);
-                }
-                conn->cmd_pending = FALSE;
+            if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
+                if (send_tagged_cmd(s, conn, vm, conn->cmd, conn->rsp, sizeof(conn->rsp)) <= 0)
+                    goto disconnected;
                 SetEvent(conn->cmd_done);
+                InterlockedExchange(&conn->cmd_pending, FALSE);
+                continue;
+            }
+            if (InterlockedCompareExchange(&conn->shutdown_pending, FALSE, FALSE)) {
+                if (send_tagged_cmd(s, conn, vm, "shutdown", buf, sizeof(buf)) <= 0)
+                    goto disconnected;
+                InterlockedExchange(&conn->shutdown_pending, FALSE);
                 continue;
             }
 
@@ -520,7 +538,7 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
             n = recv_line(s, buf, sizeof(buf));
             if (n <= 0) break; /* connection lost */
 
-            { int rc = process_async_message(vm, s, buf);
+            { int rc = process_async_message(conn, vm, s, buf);
               if (rc == 1 || rc == 2) break;   /* os_shutdown or service_stopping - reconnect loop will retry */
             }
         }
@@ -528,6 +546,11 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         disconnected:
         /* Connection lost */
         vm->agent_online = FALSE;
+        InterlockedExchange(&conn->shutdown_pending, FALSE);
+        asb_file_set_supported(vm->unique_id, &vm->runtime_id, FALSE);
+        InterlockedExchange(&vm->display_monitor_state, 0);
+        InterlockedExchange(&vm->display_hdr_state, 0);
+        InterlockedExchange(&vm->sas_supported, 0);
         vm->idd_ready = FALSE;
         /* Atomically claim the socket so we never double-close a handle that
            vm_agent_stop() may have already closed (and whose value could have
@@ -542,10 +565,10 @@ static DWORD WINAPI agent_thread_proc(LPVOID param)
         notify_agent_status(vm);
 
         /* Wake up any blocked command sender */
-        if (conn->cmd_pending) {
+        if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE)) {
             conn->rsp[0] = '\0';
-            conn->cmd_pending = FALSE;
             SetEvent(conn->cmd_done);
+            InterlockedExchange(&conn->cmd_pending, FALSE);
         }
 
         /* Don't reconnect if the VM is no longer running */
@@ -621,13 +644,19 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
         return FALSE;
     }
 
-    /* Hand the command to the connection thread (it owns the socket and is the
-       sole sender). NOTE: this is a single slot per VM (conn->cmd), not a queue,
-       so concurrent callers for the SAME VM would clobber -- safe here because
-       per VM only one caller exists (shutdown). */
+    if (!timeout_ms && !strcmp(command, "shutdown")) {
+        InterlockedExchange(&conn->shutdown_pending, TRUE);
+        return TRUE;
+    }
+    if (!TryAcquireSRWLockExclusive(&conn->cmd_lock)) return FALSE;
+    if (InterlockedCompareExchange(&conn->cmd_pending, FALSE, FALSE) ||
+        InterlockedCompareExchange(&conn->shutdown_pending, FALSE, FALSE)) {
+        ReleaseSRWLockExclusive(&conn->cmd_lock);
+        return FALSE;
+    }
     ResetEvent(conn->cmd_done);
     strcpy_s(conn->cmd, sizeof(conn->cmd), command);
-    conn->cmd_pending = TRUE;
+    InterlockedExchange(&conn->cmd_pending, TRUE);
 
     /* timeout_ms == 0  =>  FIRE-AND-FORGET. Used for shutdown/restart, which ride
        the guest powering off: the agent replies "ok" then kills itself, so there
@@ -636,15 +665,17 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
        we return immediately, so we never block the single-threaded HTTP request
        loop / the GUI thread. Delivery is confirmed by the HCS SystemExited
        monitor, not by this reply. */
-    if (timeout_ms == 0)
+    if (timeout_ms == 0) {
+        ReleaseSRWLockExclusive(&conn->cmd_lock);
         return TRUE;
+    }
 
     /* Otherwise wait up to timeout_ms for the agent's tagged reply (idd_connect
        expects a prompt "ok"). A real disconnect unblocks us: agent_thread_proc
        SetEvent()s cmd_done with an empty rsp on recv<=0, so we return FALSE. */
     if (WaitForSingleObject(conn->cmd_done, timeout_ms) != WAIT_OBJECT_0) {
         ui_log(L"Agent: command \"%S\" timed out", command);
-        conn->cmd_pending = FALSE;
+        ReleaseSRWLockExclusive(&conn->cmd_lock);
         return FALSE;
     }
 
@@ -653,6 +684,7 @@ BOOL vm_agent_send(VmInstance *instance, const char *command,
 
     ok = (strcmp(conn->rsp, "ok") == 0);
     ui_log(L"Agent: %S -> %S", command, conn->rsp);
+    ReleaseSRWLockExclusive(&conn->cmd_lock);
     return ok;
 }
 

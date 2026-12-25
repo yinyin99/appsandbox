@@ -15,6 +15,7 @@ SRC="$BUILD/qemu-src"
 OUT="$BUILD/qemu"
 FORK="$(plutil -extract repository raw -o - "$HERE/source-version.json")"
 REVISION="$(plutil -extract revision raw -o - "$HERE/source-version.json")"
+TAG="$(plutil -extract tag raw -o - "$HERE/source-version.json")"
 JOBS="${ASB_QEMU_BUILD_JOBS:-2}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "ASB_QEMU_BUILD_JOBS must be a positive integer" >&2; exit 1; }
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -37,9 +38,10 @@ if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   echo "Refusing to overwrite changes in the QEMU source tree" >&2
   exit 1
 fi
-git cat-file -e "$REVISION^{commit}" 2>/dev/null || git fetch --depth 1 "$FORK" "$REVISION"
+git rev-parse --verify "refs/tags/$TAG^{commit}" >/dev/null 2>&1 || git fetch --depth 1 "$FORK" "refs/tags/$TAG:refs/tags/$TAG"
+[ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$REVISION" ] || { echo "QEMU source tag differs from the pinned revision" >&2; exit 1; }
 if [ "$(git rev-parse HEAD 2>/dev/null || true)" != "$REVISION" ]; then
-  git switch --detach "$REVISION"
+  git switch --detach "refs/tags/$TAG"
 fi
 
 # Minimal configure: raw hypervisor + vmnet NAT + ivshmem only. No GUI/display
@@ -55,7 +57,7 @@ if [ ! -f build.ninja ] || [ "$(cat .asb-build-recipe 2>/dev/null || true)" != "
   --target-list=aarch64-softmmu \
   --extra-cflags="-ffile-prefix-map=$SRC/asb-qemu=qemu" \
   --extra-objcflags="-ffile-prefix-map=$SRC/asb-qemu=qemu" \
-  --enable-hvf --enable-vmnet \
+  --enable-hvf --enable-vmnet --enable-vhost-user --enable-vhost-net --disable-vhost-crypto --with-devices-aarch64=appsandbox \
   --disable-pixman --disable-slirp --disable-vnc --disable-gtk --disable-sdl \
   --disable-cocoa --disable-curses --disable-spice --disable-opengl --disable-virglrenderer \
   --disable-gnutls --disable-nettle --disable-gcrypt --disable-capstone \
@@ -65,7 +67,7 @@ if [ ! -f build.ninja ] || [ "$(cat .asb-build-recipe 2>/dev/null || true)" != "
   --disable-pa --disable-sndio --disable-coreaudio --disable-docs --disable-tools
 printf '%s\n' "$RECIPE" > .asb-build-recipe
 fi
-ninja -j "$JOBS" qemu-system-aarch64
+ninja -j "$JOBS" qemu-system-aarch64 vmnet-io
 mkdir -p "$OUT/bin"
 # Replace the executable with a fresh inode; overwriting a previously executed
 # Mach-O in place can leave macOS using cached validation for the old contents.
@@ -73,6 +75,10 @@ BUILT_BINARY="$(mktemp "$OUT/bin/qemu-build.XXXXXX")"
 cp qemu-system-aarch64 "$BUILT_BINARY"
 chmod 755 "$BUILT_BINARY"
 mv -f "$BUILT_BINARY" "$OUT/bin/qemu-system-aarch64-ivshmem"
+WORKER_BINARY="$(mktemp "$OUT/bin/network-worker.XXXXXX")"
+cp vmnet-io "$WORKER_BINARY"
+chmod 755 "$WORKER_BINARY"
+mv -f "$WORKER_BINARY" "$OUT/bin/vmnet-io"
 printf '%s\n' "$REVISION" > "$OUT/SOURCE_REVISION"
 echo "==> built: $OUT/bin/qemu-system-aarch64-ivshmem"
 "$OUT/bin/qemu-system-aarch64-ivshmem" -device ivshmem-plain,help > "$OUT/ivshmem-properties.txt"

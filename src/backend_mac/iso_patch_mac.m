@@ -1,57 +1,239 @@
+#define __STDC_WANT_LIB_EXT1__ 1
 #import "iso_patch_mac.h"
+#include "linux_deps.h"
+#include "linux_provision.h"
 #import "vm_dir.h"               /* AppSandbox support root (sibling of VMs/) for the driver cache */
 #import "asb_network_mac.h"
 #import <Carbon/Carbon.h>
 #include <signal.h>
+#include <string.h>
 #include <unistd.h>
 #import "../../tools/provision/win_provision.h"  /* shared answer-file generator (same source the Windows backend uses) */
 
 
-static NSString *windows_input_locale(void) {
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    if (!source) return nil;
-    NSString *sourceID = [(__bridge NSString *)TISGetInputSourceProperty(source,
-                                                    kTISPropertyInputSourceID) copy];
-    CFRelease(source);
-    NSDictionary<NSString *, NSString *> *layouts = @{
-        @"com.apple.keylayout.ABC": @"0409:00000409",
-        @"com.apple.keylayout.US": @"0409:00000409",
-        @"com.apple.keylayout.USInternational-PC": @"0409:00020409",
-        @"com.apple.keylayout.Dvorak": @"0409:00010409",
-        @"com.apple.keylayout.Dvorak-Left": @"0409:00030409",
-        @"com.apple.keylayout.Dvorak-Right": @"0409:00040409",
-        @"com.apple.keylayout.British": @"0809:00000809",
-        @"com.apple.keylayout.British-PC": @"0809:00000809",
-        @"com.apple.keylayout.German": @"0407:00000407",
-        @"com.apple.keylayout.German-DIN-2137": @"0407:00000407",
-        @"com.apple.keylayout.Austrian": @"0c07:00000407",
-        @"com.apple.keylayout.SwissGerman": @"0807:00000807",
-        @"com.apple.keylayout.French": @"040c:0000040c",
-        @"com.apple.keylayout.French-PC": @"040c:0000040c",
-        @"com.apple.keylayout.CanadianFrench-PC": @"0c0c:00001009",
-        @"com.apple.keylayout.SwissFrench": @"100c:0000100c",
-        @"com.apple.keylayout.Spanish-ISO": @"0c0a:0000040a",
-        @"com.apple.keylayout.Italian-Pro": @"0410:00000410",
-        @"com.apple.keylayout.Portuguese": @"0816:00000816",
-        @"com.apple.keylayout.Brazilian-ABNT2": @"0416:00010416",
-        @"com.apple.keylayout.Russian": @"0419:00000419",
-        @"com.apple.keylayout.RussianWin": @"0419:00000419",
-        @"com.apple.keylayout.PolishPro": @"0415:00000415",
-        @"com.apple.inputmethod.SCIM.ITABC": @"zh-CN",
-        @"com.apple.inputmethod.TCIM.Zhuyin": @"zh-TW",
-        @"com.apple.inputmethod.TCIM.Cangjie": @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{4BDF9F03-C7D3-11D4-B2AB-0080C882687E}",
-        @"com.apple.inputmethod.TCIM.Sucheng": @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{6024B45F-5C54-11D4-B921-0080C882687E}",
-        @"com.apple.inputmethod.Korean.2SetKorean": @"ko-KR"
+typedef struct {
+    const char *name;
+    unsigned language, klid;
+    const char *layout, *variant;
+} MacKeyboardLayout;
+
+static const MacKeyboardLayout *keyboard_layout_for_source(NSString *sourceID) {
+    NSString *prefix = @"com.apple.keylayout.";
+    if (![sourceID hasPrefix:prefix]) return NULL;
+    static const MacKeyboardLayout layouts[] = {
+        { "ABC", 0x0409, 0x00000409, "us", "mac" },
+        { "ABC-India", 0x4009, 0x00004009, NULL, NULL },
+        { "Albanian", 0x041c, 0x0000041c, NULL, NULL },
+        { "Arabic", 0x0401, 0x00000401, "ara", "mac" },
+        { "Arabic-AZERTY", 0x0401, 0x00020401, NULL, NULL },
+        { "Arabic-NorthAfrica", 0x0401, 0x00020401, NULL, NULL },
+        { "Arabic-QWERTY", 0x0401, 0x00000401, NULL, NULL },
+        { "ArabicPC", 0x0401, 0x00000401, NULL, NULL },
+        { "Australian", 0x0c09, 0x00000409, NULL, NULL },
+        { "Austrian", 0x0c07, 0x00000407, "at", "mac" },
+        { "Azeri", 0x042c, 0x0000042c, NULL, NULL },
+        { "Bangla", 0x0445, 0x00000445, NULL, NULL },
+        { "Belgian", 0x0813, 0x00000813, NULL, NULL },
+        { "Brazilian", 0x0416, 0x00000416, NULL, NULL },
+        { "Brazilian-ABNT2", 0x0416, 0x00010416, NULL, NULL },
+        { "British", 0x0809, 0x00000809, "gb", "mac" },
+        { "British-PC", 0x0809, 0x00000809, NULL, NULL },
+        { "Bulgarian", 0x0402, 0x00030402, NULL, NULL },
+        { "Bulgarian-Phonetic", 0x0402, 0x00020402, NULL, NULL },
+        { "Byelorussian", 0x0423, 0x00000423, NULL, NULL },
+        { "Canadian", 0x1009, 0x00000409, NULL, NULL },
+        { "Canadian-CSA", 0x0c0c, 0x00011009, NULL, NULL },
+        { "CanadianFrench-PC", 0x0c0c, 0x00001009, NULL, NULL },
+        { "Colemak", 0x0409, 0x00060409, NULL, NULL },
+        { "Croatian", 0x041a, 0x0000041a, NULL, NULL },
+        { "Croatian-PC", 0x041a, 0x0000041a, NULL, NULL },
+        { "Czech", 0x0405, 0x00000405, NULL, NULL },
+        { "Czech-QWERTY", 0x0405, 0x00010405, NULL, NULL },
+        { "Danish", 0x0406, 0x00000406, "dk", "mac" },
+        { "Devanagari", 0x0439, 0x00000439, NULL, NULL },
+        { "Dutch", 0x0413, 0x00000413, "nl", "mac" },
+        { "Dvorak", 0x0409, 0x00010409, "us", "dvorak-mac" },
+        { "Dvorak-Left", 0x0409, 0x00030409, NULL, NULL },
+        { "DVORAK-QWERTYCMD", 0x0409, 0x00010409, NULL, NULL },
+        { "Dvorak-Right", 0x0409, 0x00040409, NULL, NULL },
+        { "Estonian", 0x0425, 0x00000425, NULL, NULL },
+        { "Finnish", 0x040b, 0x0000040b, "fi", "mac" },
+        { "French", 0x040c, 0x0000040c, "fr", "mac" },
+        { "French-PC", 0x040c, 0x0000040c, NULL, NULL },
+        { "Georgian-QWERTY", 0x0437, 0x00010437, NULL, NULL },
+        { "German", 0x0407, 0x00000407, "de", "mac" },
+        { "German-DIN-2137", 0x0407, 0x00000407, NULL, NULL },
+        { "Greek", 0x0408, 0x00000408, NULL, NULL },
+        { "GreekPolytonic", 0x0408, 0x00060408, NULL, NULL },
+        { "Gujarati", 0x0447, 0x00000447, NULL, NULL },
+        { "Gurmukhi", 0x0446, 0x00000446, NULL, NULL },
+        { "Hebrew", 0x040d, 0x0000040d, NULL, NULL },
+        { "Hebrew-PC", 0x040d, 0x0000040d, NULL, NULL },
+        { "Hebrew-QWERTY", 0x040d, 0x0000040d, "il", "phonetic" },
+        { "Hungarian", 0x040e, 0x0000040e, NULL, NULL },
+        { "Hungarian-QWERTY", 0x040e, 0x0001040e, NULL, NULL },
+        { "Icelandic", 0x040f, 0x0000040f, "is", "mac" },
+        { "Irish", 0x1809, 0x00001809, NULL, NULL },
+        { "Italian", 0x0410, 0x00000410, "it", "mac" },
+        { "Italian-Pro", 0x0410, 0x00000410, NULL, NULL },
+        { "Kannada", 0x044b, 0x0000044b, NULL, NULL },
+        { "Kazakh", 0x043f, 0x0000043f, NULL, NULL },
+        { "LatinAmerican", 0x080a, 0x0000080a, NULL, NULL },
+        { "Latvian", 0x0426, 0x00010426, NULL, NULL },
+        { "Lithuanian", 0x0427, 0x00010427, NULL, NULL },
+        { "Malayalam", 0x044c, 0x0000044c, NULL, NULL },
+        { "Nepali", 0x0461, 0x00000461, NULL, NULL },
+        { "Norwegian", 0x0414, 0x00000414, "no", "mac" },
+        { "Persian", 0x0429, 0x00000429, NULL, NULL },
+        { "Persian-ISIRI2901", 0x0429, 0x00050429, NULL, NULL },
+        { "Polish", 0x0415, 0x00010415, NULL, NULL },
+        { "PolishPro", 0x0415, 0x00000415, NULL, NULL },
+        { "Portuguese", 0x0816, 0x00000816, "pt", "mac" },
+        { "Romanian", 0x0418, 0x00020418, NULL, NULL },
+        { "Romanian-Standard", 0x0418, 0x00010418, NULL, NULL },
+        { "Russian", 0x0419, 0x00000419, "ru", "mac" },
+        { "Russian-Phonetic", 0x0419, 0x00020419, "ru", "phonetic" },
+        { "RussianWin", 0x0419, 0x00000419, NULL, NULL },
+        { "Serbian", 0x0c1a, 0x00000c1a, NULL, NULL },
+        { "Serbian-Latin", 0x081a, 0x0000081a, NULL, NULL },
+        { "Sinhala", 0x045b, 0x0000045b, NULL, NULL },
+        { "Slovak", 0x041b, 0x0000041b, NULL, NULL },
+        { "Slovak-QWERTY", 0x041b, 0x0001041b, NULL, NULL },
+        { "Slovenian", 0x0424, 0x00000424, NULL, NULL },
+        { "Spanish", 0x0c0a, 0x0000040a, NULL, NULL },
+        { "Spanish-ISO", 0x0c0a, 0x0000040a, NULL, NULL },
+        { "Swedish", 0x041d, 0x0000041d, "se", "mac" },
+        { "Swedish-Pro", 0x041d, 0x0000041d, NULL, NULL },
+        { "SwissFrench", 0x100c, 0x0000100c, "ch", "fr_mac" },
+        { "SwissGerman", 0x0807, 0x00000807, "ch", "de_mac" },
+        { "Telugu", 0x044a, 0x0000044a, NULL, NULL },
+        { "Thai", 0x041e, 0x0000041e, NULL, NULL },
+        { "Thai-PattaChote", 0x041e, 0x0001041e, NULL, NULL },
+        { "Turkish", 0x041f, 0x0001041f, NULL, NULL },
+        { "Turkish-QWERTY", 0x041f, 0x0000041f, NULL, NULL },
+        { "Turkish-QWERTY-PC", 0x041f, 0x0000041f, NULL, NULL },
+        { "Turkish-Standard", 0x041f, 0x0001041f, NULL, NULL },
+        { "Ukrainian", 0x0422, 0x00000422, "ua", "macOS" },
+        { "Ukrainian-PC", 0x0422, 0x00000422, NULL, NULL },
+        { "Urdu", 0x0420, 0x00000420, NULL, NULL },
+        { "US", 0x0409, 0x00000409, "us", "mac" },
+        { "USExtended", 0x0409, 0x00020409, NULL, NULL },
+        { "USInternational-PC", 0x0409, 0x00020409, NULL, NULL },
+        { "Vietnamese", 0x042a, 0x0000042a, NULL, NULL },
     };
-    NSString *locale = sourceID ? layouts[sourceID] : nil;
-    if (!locale && [sourceID hasPrefix:@"com.apple.inputmethod.Kotoeri."])
-        locale = @"ja-JP";
-    if (sourceID && !locale)
-        NSLog(@"Windows keyboard: no input profile mapping for %@", sourceID);
-    return locale;
+    const char *name = [sourceID substringFromIndex:prefix.length].UTF8String;
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(layouts[0]); ++i)
+        if (!strcmp(name, layouts[i].name)) return &layouts[i];
+    return NULL;
+}
+
+static NSString *windows_input_locale_for_source(NSString *sourceID) {
+    const MacKeyboardLayout *key = keyboard_layout_for_source(sourceID);
+    if (key) return [NSString stringWithFormat:@"%04x:%08x", key->language, key->klid];
+    if ([sourceID isEqualToString:@"com.apple.inputmethod.TCIM.Cangjie"])
+        return @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{4BDF9F03-C7D3-11D4-B2AB-0080C882687E}";
+    if ([sourceID isEqualToString:@"com.apple.inputmethod.TCIM.Sucheng"])
+        return @"0404:{531FDEBF-9B4C-4A43-A2AA-960E8FCDC732}{6024B45F-5C54-11D4-B921-0080C882687E}";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.Kotoeri."]) return @"ja-JP";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.Korean."]) return @"ko-KR";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.SCIM."]) return @"zh-CN";
+    if ([sourceID hasPrefix:@"com.apple.inputmethod.TCIM."]) return @"zh-TW";
+    return nil;
+}
+
+static void read_linux_region(AsbLinuxProvisioning *settings, char *locale, size_t capacity, NSString *sourceID) {
+    NSString *identifier = NSLocale.currentLocale.localeIdentifier;
+    const char *owner = getenv("SUDO_USER");
+    if (getuid() == 0 && owner && *owner) {
+        NSString *home = NSHomeDirectoryForUser(@(owner));
+        NSURL *preferences = home ? [NSURL fileURLWithPath:
+            [home stringByAppendingPathComponent:@"Library/Preferences/.GlobalPreferences.plist"]] : nil;
+        id locale = preferences ? [NSDictionary dictionaryWithContentsOfURL:preferences error:nil][@"AppleLocale"] : nil;
+        if ([locale isKindOfClass:NSString.class] && [locale length]) identifier = locale;
+    }
+    NSDictionary *parts = [NSLocale componentsFromLocaleIdentifier:identifier];
+    NSMutableArray<NSString *> *tag = [NSMutableArray array];
+    for (NSString *key in @[NSLocaleLanguageCode, NSLocaleScriptCode, NSLocaleCountryCode])
+        if ([parts[key] length]) [tag addObject:parts[key]];
+    asb_linux_locale_from_tag([tag componentsJoinedByString:@"-"].UTF8String, locale, capacity);
+    settings->locale = locale;
+    if (!sourceID.length) return;
+
+    const MacKeyboardLayout *key = keyboard_layout_for_source(sourceID);
+    const char *layout = NULL, *variant = "";
+    if (key) {
+        if (key->layout) {
+            layout = key->layout;
+            variant = key->variant;
+            if (!strcmp(layout, "us") && KBGetLayoutType(LMGetKbdType()) == kKeyboardISO)
+                variant = !strcmp(variant, "dvorak-mac") ? "dvorak-mac-iso" : "mac-iso";
+        } else {
+            layout = asb_linux_xkb_layout(key->klid, &variant);
+        }
+    }
+    const char *inputMethod = NULL;
+    NSDictionary *filter = @{ (__bridge NSString *)kTISPropertyInputSourceID: sourceID };
+    NSArray *sources = key ? nil : CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)filter, true));
+    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
+    CFTypeRef type = source ? TISGetInputSourceProperty(source, kTISPropertyInputSourceType) : NULL;
+    if (type && !CFEqual(type, kTISTypeKeyboardLayout)) {
+        NSArray<NSString *> *languages = (__bridge NSArray *)TISGetInputSourceProperty(source, kTISPropertyInputSourceLanguages);
+        NSDictionary *language = [NSLocale componentsFromLocaleIdentifier:languages.firstObject ?: @""];
+        NSString *code = language[NSLocaleLanguageCode];
+        if ([code isEqualToString:@"ja"]) {
+            layout = KBGetLayoutType(LMGetKbdType()) == kKeyboardJIS ? "jp" : "us";
+            variant = "";
+            inputMethod = "mozc-jp";
+        } else if ([code isEqualToString:@"ko"]) {
+            layout = "kr";
+            variant = "kr104";
+            inputMethod = "hangul";
+        } else if ([code isEqualToString:@"zh"]) {
+            NSString *region = language[NSLocaleCountryCode];
+            BOOL traditional = [language[NSLocaleScriptCode] isEqualToString:@"Hant"] ||
+                [@[@"TW", @"HK", @"MO"] containsObject:region ?: @""];
+            layout = "us";
+            variant = "";
+            inputMethod = traditional ? "chewing" : "libpinyin";
+        }
+    }
+    settings->keyboard = layout;
+    settings->keyboard_variant = *variant ? variant : NULL;
+    settings->input_method = inputMethod;
 }
 
 @implementation IsoPatchMac
+
++ (NSString *)currentKeyboardSourceID {
+    uid_t uid = VmDir.ownerUID;
+    if (geteuid() == 0 && uid != 0) {
+        NSTask *task = [NSTask new];
+        NSPipe *output = [NSPipe pipe];
+        task.launchPath = @"/bin/launchctl";
+        task.arguments = @[@"asuser", [NSString stringWithFormat:@"%u", uid], @"/usr/bin/sudo", @"-n", @"-H",
+                           @"-u", [NSString stringWithFormat:@"#%u", uid], @"--",
+                           NSBundle.mainBundle.executablePath, @"--keyboard-source"];
+        task.standardOutput = output;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        task.terminationHandler = ^(NSTask *finished) { dispatch_semaphore_signal(done); };
+        if ([task launchAndReturnError:nil]) {
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
+                [task terminate];
+            } else if (task.terminationStatus == 0) {
+                NSData *data = output.fileHandleForReading.readDataToEndOfFile;
+                NSString *identifier = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (identifier.length) return identifier;
+            }
+        }
+        NSLog(@"Could not read the desktop user's keyboard source. Using guest defaults.");
+        return @"";
+    }
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    if (!source) return @"";
+    NSString *identifier = (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+    CFRelease(source);
+    return identifier ?: @"";
+}
 
 + (nullable NSString *)toolPath {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -279,6 +461,12 @@ static BOOL s_workersStopping;
     return [self runWorkerArgs:args networkPort:nil progress:progressBlock completion:completion];
 }
 
++ (void)growDiskAtURL:(NSURL *)diskURL diskGb:(int)diskGb guestType:(NSString *)guestType
+           completion:(IsoPatchCompletion)completion {
+    [self runWorkerArgs:@[@"grow-disk", diskURL.path, @(diskGb).stringValue, guestType.lowercaseString]
+                progress:nil completion:completion];
+}
+
 #pragma mark - Privileged workers
 
 + (void)runPrivilegedArgs:(NSArray<NSString *> *)args
@@ -335,7 +523,7 @@ static BOOL s_workersStopping;
     NSError *networkError = nil;
     AsbNatNetwork *network = [AsbNatNetwork sharedNetworkWithError:&networkError];
     AsbNatPort *port = network ? [[AsbNatPort alloc] initWithNetwork:network
-        name:name datagram:YES error:&networkError] : nil;
+        name:name error:&networkError] : nil;
     if (!port) { completion(networkError); return; }
     [port startWithCompletion:^(NSError *error) {
         if (error) { [port stop]; completion(error); return; }
@@ -377,10 +565,12 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
                         outDisk:(NSURL *)outDiskURL
                signedPayloadZip:(NSString *)signedPayloadZip
                       netkvmZip:(nullable NSString *)netkvmZip
+                     vioscsiZip:(nullable NSString *)vioscsiZip
                      sshMsiPath:(nullable NSString *)sshMsiPath
                          vmName:(NSString *)vmName
                       adminUser:(NSString *)adminUser
                       adminPass:(NSString *)adminPass
+                 keyboardSource:(NSString *)sourceID
                            lang:(nullable NSString *)lang
                          diskGb:(int)diskGb
                        testMode:(BOOL)testMode
@@ -405,7 +595,9 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
                               ? sshMsiPath.lastPathComponent : nil;
     BOOL hasOverride = (lang.length > 0);
     NSString *initialLang = hasOverride ? lang : @"en-US";
-    NSString *inputLocale = windows_input_locale();
+    NSString *inputLocale = windows_input_locale_for_source(sourceID);
+    if (sourceID.length && !inputLocale)
+        NSLog(@"Windows keyboard: no input profile mapping for %@", sourceID);
     if (!write_unattend_xml([provDir stringByAppendingPathComponent:@"unattend.xml"],
                             vmName, adminUser, adminPass, initialLang, inputLocale, testMode, templateMode) ||
         !write_prov_scripts(provDir, sshMsiName, templateMode == 2)) {
@@ -432,6 +624,7 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
      * language and reports it via LANG: so we re-generate unattend.xml in-process below. */
     if (hasOverride)       { [args addObject:@"--lang"];       [args addObject:lang]; }
     if (netkvmZip.length)  { [args addObject:@"--netkvm-zip"]; [args addObject:netkvmZip]; }
+    if (vioscsiZip.length) { [args addObject:@"--vioscsi-zip"]; [args addObject:vioscsiZip]; }
     if (sshMsiPath.length) { [args addObject:@"--ssh-msi"];    [args addObject:sshMsiPath]; }
 
     /* Wrap progress: intercept the LANG sentinel to re-generate unattend.xml in-process with the
@@ -464,74 +657,7 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
 
 /* Mirror of ensure_ssh_msi_cached: download the OpenSSH ARM64 MSI once, cache it under
  * <Caches>/AppSandbox/, return the cached path (or nil). Blocking; the build flow runs off-main. */
-+ (NSString *)ensureOpenSSHMsiCached {
-    NSString *name = @"OpenSSH-ARM64-v10.0.0.0.msi";
-    NSString *urlStr = @"https://github.com/PowerShell/Win32-OpenSSH/releases/download/"
-                        "10.0.0.0p2-Preview/OpenSSH-ARM64-v10.0.0.0.msi";
-    /* Cache under the AppSandbox support dir (sibling of VMs/ + restore.ipsw), NOT ~/Library/Caches —
-     * VmDir's root is sudo-aware, so the daemon (root) and the GUI (user) share one cache. */
-    NSString *cacheDir = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
-    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *dst = [cacheDir stringByAppendingPathComponent:name];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return dst;
-
-    /* Synchronous download (follows the GitHub->CDN redirect). */
-    __block NSData *data = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDataTask *t = [[NSURLSession sharedSession]
-        dataTaskWithURL:[NSURL URLWithString:urlStr]
-      completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
-        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-        if (d.length && (code == 200 || code == 0) && !err) data = d;
-        dispatch_semaphore_signal(sem);
-    }];
-    [t resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)180 * NSEC_PER_SEC)) != 0)
-        [t cancel];   /* timeout: don't leak the in-flight task */
-    if (data.length && [data writeToFile:dst atomically:YES]) return dst;
-    return nil;
-}
-
-/* See iso_patch_mac.h. Cache the signed Windows release zip. Mirrors ensureOpenSSHMsiCached: a single
- * atomic write to a version-named file under the AppSandbox support dir (sibling of VMs/), shared by
- * the root daemon + GUI. build-windows extracts the needed members into its own per-build temp. */
-+ (nullable NSString *)ensureSignedWinPayloadZipCached {
-    /* Signed ARM64 release: EV-signed agent EXEs + MS-attestation-signed drivers (VDD/VAD/AppSandboxSHM/
-     * devcon). The release version is pinned in the cached filename, so a newer release auto-invalidates
-     * the cache. The URL must stay publicly fetchable by an unauthenticated client. */
-    NSString *name   = @"AppSandbox-0.1.11-win-arm64.zip";
-    NSString *urlStr = @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.11/AppSandbox-0.1.11-win-arm64.zip";
-    NSString *cacheDir = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
-    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
-                              withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *dst = [cacheDir stringByAppendingPathComponent:name];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return dst;   /* cache hit */
-
-    /* Synchronous download (follows the GitHub->CDN redirect). The atomic writeToFile makes concurrent
-     * creates race-safe (worst case: a redundant download), exactly like the OpenSSH MSI. */
-    __block NSData *data = nil;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    NSURLSessionDataTask *t = [[NSURLSession sharedSession]
-        dataTaskWithURL:[NSURL URLWithString:urlStr]
-      completionHandler:^(NSData *d, NSURLResponse *resp, NSError *err) {
-        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-        if (d.length && (code == 200 || code == 0) && !err) data = d;
-        dispatch_semaphore_signal(sem);
-    }];
-    [t resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)300 * NSEC_PER_SEC)) != 0)
-        [t cancel];   /* timeout: don't leak the in-flight task */
-    if (data.length && [data writeToFile:dst atomically:YES]) return dst;
-    return nil;
-}
-
-/* See iso_patch_mac.h. Cache the vendored NetKVM zip. Mirrors ensureSignedWinPayloadZipCached: a single
- * atomic write to a fixed-named file under the AppSandbox support dir (sibling of VMs/), shared by the
- * root daemon + GUI. Pulled from the public repo (raw.githubusercontent.com); the file never changes. */
-+ (nullable NSString *)ensureNetkvmZipCached {
-    NSString *name   = @"netkvm-arm64.zip";
-    NSString *urlStr = @"https://raw.githubusercontent.com/jamesstringer90/appsandbox/main/vendor/virtio-win/netkvm-arm64.zip";
+static NSString *ensure_download_cached(NSString *name, NSString *urlStr, int timeout) {
     NSString *cacheDir = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
     [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir
                               withIntermediateDirectories:YES attributes:nil error:nil];
@@ -548,10 +674,105 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
         dispatch_semaphore_signal(sem);
     }];
     [t resume];
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)180 * NSEC_PER_SEC)) != 0)
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout * NSEC_PER_SEC)) != 0) {
         [t cancel];
+        return nil;
+    }
     if (data.length && [data writeToFile:dst atomically:YES]) return dst;
     return nil;
+}
+
++ (nullable NSTask *)stageWindowsGpuPayloadAtURL:(NSURL *)directory
+                                          releaseZip:(NSString *)zip
+                                           completion:(IsoPatchCompletion)completion {
+    return [self runWorkerArgs:@[@"stage-windows-gpu", zip, directory.path] progress:nil
+        completion:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(error); });
+        }];
+}
+
+static NSString *ensure_virtio_zip_cached(NSString *name, NSString *ref) {
+    NSString *url = [NSString stringWithFormat:@"https://raw.githubusercontent.com/jamesstringer90/appsandbox/%@/vendor/virtio-win/%@", ref, name];
+    return ensure_download_cached(name, url, 180);
+}
+
++ (NSString *)ensureOpenSSHMsiCached {
+    return ensure_download_cached(@"OpenSSH-ARM64-v10.0.0.0.msi",
+        @"https://github.com/PowerShell/Win32-OpenSSH/releases/download/"
+         "10.0.0.0p2-Preview/OpenSSH-ARM64-v10.0.0.0.msi", 180);
+}
+
++ (nullable NSString *)ensureSignedWinPayloadZipCached {
+    return ensure_download_cached(@"AppSandbox-0.1.19-win-arm64.zip",
+        @"https://github.com/jamesstringer90/appsandbox/releases/download/v0.1.19/AppSandbox-0.1.19-win-arm64.zip", 300);
+}
+
++ (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
+                       outDisk:(NSURL *)diskURL
+                        vmName:(NSString *)name
+                     adminUser:(NSString *)user
+                     adminPass:(NSString *)password
+                        diskGb:(int)diskGb
+                    sshEnabled:(BOOL)sshEnabled
+                keyboardSource:(NSString *)sourceID
+                      progress:(IsoPatchProgress)progress
+                    completion:(IsoPatchCompletion)completion {
+    char hash[110];
+    const char *plain = password.UTF8String;
+    if (!asb_linux_password_hash(plain, [password lengthOfBytesUsingEncoding:NSUTF8StringEncoding], hash, sizeof(hash))) {
+        completion([NSError errorWithDomain:@"IsoPatchMac" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"Could not hash the Ubuntu account password"}]);
+        return;
+    }
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"asb-linux-stage-XXXXXX"];
+    char *staging = strdup(path.fileSystemRepresentation);
+    if (!staging || !mkdtemp(staging)) {
+        int code = staging ? errno : ENOMEM;
+        free(staging);
+        memset_s(hash, sizeof(hash), 0, sizeof(hash));
+        completion([NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil]);
+        return;
+    }
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *directory = [files stringWithFileSystemRepresentation:staging length:strlen(staging)];
+    free(staging);
+    __attribute__((objc_precise_lifetime)) NSString *hostname = name.lowercaseString;
+    __attribute__((objc_precise_lifetime)) NSString *timezone = NSTimeZone.localTimeZone.name;
+    char locale[48];
+    AsbLinuxProvisioning settings = { .user = user.UTF8String, .password_hash = hash,
+        .hostname = hostname.UTF8String, .timezone = timezone.UTF8String, .ssh_enabled = sshEnabled };
+    read_linux_region(&settings, locale, sizeof(locale), sourceID);
+    NSString *manifestPath = [directory stringByAppendingPathComponent:@"manifest.tsv"];
+    int staged = asb_linux_write_manifest(directory.fileSystemRepresentation,
+                                         manifestPath.fileSystemRepresentation, &settings);
+    memset_s(hash, sizeof(hash), 0, sizeof(hash));
+    if (staged != 0) {
+        [files removeItemAtPath:directory error:nil];
+        completion([NSError errorWithDomain:@"IsoPatchMac" code:1
+           userInfo:@{NSLocalizedDescriptionKey: @"Could not write the Ubuntu provisioning manifest"}]);
+        return;
+    }
+    NSString *cache = [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
+    NSString *resources = NSBundle.mainBundle.resourcePath;
+    NSString *gpu = [resources stringByAppendingPathComponent:@"linux-gpu"];
+    NSMutableArray *arguments = [@[@"build-ubuntu", @"--iso", isoURL.path, @"--out", diskURL.path,
+        @"--stage", manifestPath, @"--cache-dir", cache,
+        @"--tag", @ASB_LINUX_CLIENT_TAG_A, @"--disk-gb", @(diskGb).stringValue] mutableCopy];
+    if ([files fileExistsAtPath:[gpu stringByAppendingPathComponent:@"driver/asb_umd12.so"]])
+        [arguments addObject:@"--gpu-runtime"];
+    [self runWorkerArgs:arguments
+        progress:progress completion:^(NSError *err) {
+            [files removeItemAtPath:directory error:nil];
+            completion(err);
+        }];
+}
+
++ (nullable NSString *)ensureNetkvmZipCached {
+    return ensure_virtio_zip_cached(@"netkvm-arm64.zip", @"main");
+}
+
++ (nullable NSString *)ensureVioscsiZipCached {
+    return ensure_virtio_zip_cached(@"vioscsi-arm64-0.1.302.zip", @"main");
 }
 
 #pragma mark - stage (privileged)
@@ -590,6 +811,7 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
 + (void)stageAgentIntoDiskAtURL:(NSURL *)diskURL
                agentResourceDir:(NSString *)agentResDir
                        adminUser:(NSString *)adminUser
+                  keyboardSource:(NSString *)sourceID
                     computerName:(NSString *)computerName
                           diskGb:(int)diskGb
                      sshEnabled:(BOOL)sshEnabled
@@ -637,6 +859,7 @@ static BOOL write_prov_scripts(NSString *dir, NSString *sshMsiName, BOOL fromMed
         @"--wait-for-user", adminUser,
     ] mutableCopy];
     if (sshEnabled) [args addObject:@"--enable-ssh"];
+    if (sourceID.length) [args addObjectsFromArray:@[@"--keyboard-source", sourceID]];
     if (computerName.length) {
         [args addObject:@"--computer-name"];
         [args addObject:computerName];

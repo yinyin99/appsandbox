@@ -183,6 +183,12 @@ ASB_API BOOL    asb_vm_agent_online(AsbVm vm);
    would itself become the single consumer and blank the display. Poll it on an interval
    (it disturbs nothing) and gate display-open on it. */
 ASB_API BOOL    asb_vm_idd_ready(AsbVm vm);
+ASB_API int     asb_vm_display_monitor_state(AsbVm vm);
+ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled);
+ASB_API int     asb_vm_display_hdr_state(AsbVm vm);
+ASB_API HRESULT asb_vm_set_display_hdr_enabled(AsbVm vm, BOOL enabled);
+ASB_API BOOL    asb_vm_sas_supported(AsbVm vm);
+ASB_API HRESULT asb_vm_send_sas(AsbVm vm);
 ASB_API void    asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed);
 ASB_API BOOL    asb_vm_is_building(AsbVm vm);
 ASB_API DWORD   asb_vm_ram_mb(AsbVm vm);
@@ -197,11 +203,12 @@ ASB_API DWORD   asb_vm_ssh_port(AsbVm vm);
 
 ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name);
 ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb);
+ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb);
 ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores);
 ASB_API HRESULT asb_vm_set_gpu(AsbVm vm, int gpu_mode);
 ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *gpu_id);
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode);
-ASB_API HRESULT asb_vm_set_disk(AsbVm vm, DWORD hdd_gb);
+ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter);
 
 /* ---- Snapshots ---- */
 
@@ -266,6 +273,7 @@ ASB_API void asb_set_last_iso_path(const wchar_t *path);
 ASB_API const wchar_t *asb_get_last_iso_path(void);
 ASB_API void asb_set_suppress_tray_warn(BOOL suppress);
 ASB_API BOOL asb_get_suppress_tray_warn(void);
+ASB_API int asb_get_api_port(void);
 
 /* Set HINSTANCE (needed by modules that use ui_get_instance). */
 ASB_API void asb_set_hinstance(HINSTANCE hInst);
@@ -293,6 +301,7 @@ ASB_API VmInstance   *asb_find_vm_by_id(UINT64 id);
 ASB_API SnapshotTree *asb_vm_snap_tree(AsbVm vm);
 ASB_API GpuList      *asb_gpu_list(void);
 ASB_API int           asb_vm_index(AsbVm vm);
+BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out);
 
 /* Tear down the VM's HCN endpoint, and the shared network too if no other
    running VM is still attached to a network of the same mode. Safe to call

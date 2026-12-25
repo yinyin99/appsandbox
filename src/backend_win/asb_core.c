@@ -1,3 +1,5 @@
+#include "../core/linux_provision.h"
+#include "../core/protocol.h"
 /*
  * asb_core.c -- App Sandbox Core Library implementation.
  *
@@ -9,10 +11,15 @@
 #include <winsock2.h>
 #include "asb_core.h"
 #include "asb_events.h"
+#include "agent_version.h"
 #include "api_contract.h"
+#include "api_json.h"
 #include "headless_vm.h"
+#include "../core/file_transfer.h"
 #include "hcs_vm.h"
 #include "gpu_enum.h"
+#include "cuda_update.h"
+#include "gpu_delivery.h"
 #include "hcn_network.h"
 #include "disk_util.h"
 #include "d3dlayers.h"
@@ -23,14 +30,15 @@
 #include "prereq.h"
 #include "ui.h"
 #include "../core/linux_deps.h"
+#include "../../tools/transport/asb_clipboard_temp.h"
 
 #include <stdio.h>
+#include <limits.h>
 #include <io.h>
 #include <stdlib.h>
 #include <shlobj.h>
+#include <aclapi.h>
 #include <stdarg.h>
-#include <virtdisk.h>
-#pragma comment(lib, "virtdisk.lib")
 
 /* ---- DLL module handle (for locating iso-patch.exe, resources, etc.) ---- */
 
@@ -124,7 +132,10 @@ ASB_API const wchar_t *asb_validate_gpu_selection(int gpu_mode, const wchar_t *g
 static void prepare_gl_layers_share(GpuDriverShareList *shares)
 {
     static const wchar_t *const mesa_trio[] = {
-        L"opengl32.dll", L"gallium_wgl.dll", L"z-1.dll"
+        L"opengl32.dll", L"gallium_wgl.dll", L"z-1.dll",
+#if defined(_M_ARM64)
+        L"appsandbox-mesa-opengl32.dll",
+#endif
     };
     wchar_t dir[MAX_PATH], exe[MAX_PATH], res[MAX_PATH];
     wchar_t src[MAX_PATH], dst[MAX_PATH], *slash;
@@ -150,6 +161,45 @@ static void prepare_gl_layers_share(GpuDriverShareList *shares)
     }
 
     gpu_append_gl_layers_share(shares, dir);
+}
+
+static void asb_log(const wchar_t *fmt, ...);
+
+static void prepare_gpu_driver_shares(VmConfig *config, BOOL for_boot)
+{
+    GpuList *current = NULL, *gpus = &g_gpu_list;
+    BOOL windows;
+    config->gpu_shares.count = 0;
+    if (config->gpu_mode != GPU_DEFAULT || config->is_template) return;
+    windows = _wcsicmp(config->os_type, L"Windows") == 0;
+#if defined(_M_X64)
+    if (windows && for_boot) {
+        int i;
+        for (i = 0; i < g_gpu_list.count; i++) {
+            const GpuInfo *gpu = &g_gpu_list.gpus[i];
+            if (_wcsicmp(gpu->service, L"nvlddmkm") ||
+                (config->gpu_id[0] && _wcsicmp(gpu->interface_path, config->gpu_id)))
+                continue;
+            current = calloc(1, sizeof(*current));
+            if (current && gpu_enumerate(current)) gpus = current;
+            break;
+        }
+    }
+#endif
+    gpu_get_driver_shares(gpus, &config->gpu_shares);
+    if (_wcsicmp(config->os_type, L"Linux") == 0)
+        gpu_append_lxsslib_share(&config->gpu_shares);
+    else if (windows) {
+        gpu_append_amd_gl_vk_driver_shares(gpus, &config->gpu_shares);
+        if (for_boot) {
+            gpu_append_nvidia_drs_share(gpus, &config->gpu_shares);
+            gpu_append_nvidia_graphics_shim_share(gpus, &config->gpu_shares);
+            prepare_gl_layers_share(&config->gpu_shares);
+            if (gpus == current && !cuda_prepare_driver_share(gpus, config->gpu_id, &config->gpu_shares))
+                asb_log(L"CUDA preparation failed (error %lu). Using the standard NVIDIA share.", GetLastError());
+        }
+    }
+    free(current);
 }
 
 typedef struct {
@@ -216,6 +266,7 @@ static void stop_template_copies(void)
 
 static wchar_t g_last_iso_path[MAX_PATH] = { 0 };
 static BOOL g_suppress_tray_warn = FALSE;
+static int g_api_port = ASB_API_DEFAULT_PORT;
 
 static CRITICAL_SECTION g_cs;
 static BOOL g_initialized = FALSE;
@@ -484,40 +535,76 @@ ASB_API VmInstance *asb_find_vm_by_id(UINT64 id)
 
 /* ---- Per-VM state JSON (beside disk.vhdx) ---- */
 
-static void get_state_json_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_len)
+static BOOL get_state_json_path(const wchar_t *vhdx_path, wchar_t *out, size_t out_len)
 {
     wchar_t dir[MAX_PATH];
-    const wchar_t *last_slash;
-    wcscpy_s(dir, MAX_PATH, vhdx_path);
-    last_slash = wcsrchr(dir, L'\\');
-    if (last_slash) dir[last_slash - dir] = L'\0';
-    swprintf_s(out, out_len, L"%s\\vm_state.json", dir);
+    return get_vm_disk_root(vhdx_path, dir) &&
+        swprintf_s(out, out_len, L"%s\\vm_state.json", dir) > 0;
 }
 
-ASB_API void vm_save_state_json(const wchar_t *vhdx_path, BOOL install_complete)
+void vm_save_state_json(VmInstance *vm)
 {
-    wchar_t path[MAX_PATH];
+    wchar_t path[MAX_PATH], temporary[MAX_PATH];
     FILE *f;
-    get_state_json_path(vhdx_path, path, MAX_PATH);
-    if (_wfopen_s(&f, path, L"w") != 0 || !f) return;
-    fprintf(f, "{\"installComplete\":%d}\n", install_complete ? 1 : 0);
-    fclose(f);
-}
+    vm->state_save_pending = TRUE;
+    if (!get_state_json_path(vm->vhdx_path, path, ARRAYSIZE(path)) ||
+        swprintf_s(temporary, ARRAYSIZE(temporary), L"%s.tmp", path) < 0) return;
 
-ASB_API BOOL vm_load_state_json(const wchar_t *vhdx_path)
-{
-    wchar_t path[MAX_PATH];
-    FILE *f;
-    char buf[256];
-    BOOL result = FALSE;
-    get_state_json_path(vhdx_path, path, MAX_PATH);
-    if (_wfopen_s(&f, path, L"r") != 0 || !f) return FALSE;
-    if (fgets(buf, sizeof(buf), f)) {
-        if (strstr(buf, "\"installComplete\":1"))
-            result = TRUE;
+    BOOL ok = _wfopen_s(&f, temporary, L"w") == 0 && f;
+    if (ok) {
+        char version[ASB_AGENT_VERSION_TEXT_SIZE];
+        asb_agent_version_format((uint32_t)vm->agent_version, version);
+        ok = fprintf(f, "{\"installComplete\":%d,\"diskResizeSupported\":%d,\"agentVersion\":\"%s\"}\n",
+                     vm->install_complete != 0, vm->disk_resize_supported != 0, version) > 0 && !ferror(f);
+        if (fclose(f) != 0) ok = FALSE;
+        if (ok) ok = MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
+    if (ok) {
+        vm->state_save_pending = FALSE;
+        InterlockedExchange(&vm->legacy_disk_resize_supported, FALSE);
+    } else {
+        DeleteFileW(temporary);
+        asb_log(L"Could not save VM state for \"%s\".", vm->name);
+    }
+}
+
+static BOOL read_vm_state_json(const wchar_t *path, wchar_t *buf, size_t count)
+{
+    FILE *f;
+    if (_wfopen_s(&f, path, L"r,ccs=UTF-8") != 0 || !f) return FALSE;
+    BOOL ok = fgetws(buf, (int)count, f) != NULL;
     fclose(f);
-    return result;
+    return ok;
+}
+
+static void load_vm_state_json(VmInstance *vm)
+{
+    wchar_t path[MAX_PATH], buf[256];
+    int installed = 0;
+    BOOL has_path = get_state_json_path(vm->vhdx_path, path, ARRAYSIZE(path));
+    if (has_path && read_vm_state_json(path, buf, ARRAYSIZE(buf))) {
+        api_json_get_int(buf, L"installComplete", &installed);
+        wchar_t value[ASB_AGENT_VERSION_TEXT_SIZE];
+        int disk_resize;
+        if (api_json_get_int(buf, L"diskResizeSupported", &disk_resize)) {
+            vm->disk_resize_supported = disk_resize != 0;
+            vm->legacy_disk_resize_supported = FALSE;
+        }
+        char text[ASB_AGENT_VERSION_TEXT_SIZE];
+        if (api_json_get_string(buf, L"agentVersion", value, ARRAYSIZE(value)) &&
+            WideCharToMultiByte(CP_UTF8, 0, value, -1, text, sizeof(text), NULL, NULL))
+            vm->agent_version = (LONG)asb_agent_version_parse(text);
+    }
+    if (has_path && !vm->install_complete && installed != 1) {
+        const wchar_t *slash = wcsrchr(vm->vhdx_path, L'\\');
+        wchar_t legacy_path[MAX_PATH];
+        if (slash && swprintf_s(legacy_path, ARRAYSIZE(legacy_path), L"%.*s\\vm_state.json",
+                               (int)(slash - vm->vhdx_path), vm->vhdx_path) > 0 &&
+            _wcsicmp(legacy_path, path) && read_vm_state_json(legacy_path, buf, ARRAYSIZE(buf)))
+            api_json_get_int(buf, L"installComplete", &installed);
+    }
+    if (installed == 1) vm->install_complete = TRUE;
+    if (vm->legacy_disk_resize_supported) vm_save_state_json(vm);
 }
 
 /* ---- Config file path ---- */
@@ -598,6 +685,47 @@ static BOOL ensure_appsandbox_ssh_key(wchar_t *pubkey_out, int cap)
 
 /* ---- Persistence: save VM list ---- */
 
+static DWORD config_allow_user_write(const wchar_t *path)
+{
+    HANDLE file=INVALID_HANDLE_VALUE,token=NULL;
+    TOKEN_USER *user=NULL;
+    PSECURITY_DESCRIPTOR descriptor=NULL;
+    PACL previous=NULL,updated=NULL;
+    DWORD error=ERROR_SUCCESS,size=0;
+    BY_HANDLE_FILE_INFORMATION info;
+    file=CreateFileW(path,READ_CONTROL|WRITE_DAC|FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,NULL,OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if (file==INVALID_HANDLE_VALUE) { error=GetLastError();goto done; }
+    if (!GetFileInformationByHandle(file,&info)) { error=GetLastError();goto done; }
+    if ((info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY)) ||
+        info.nNumberOfLinks!=1) { error=ERROR_INVALID_DATA;goto done; }
+    if (!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)) { error=GetLastError();goto done; }
+    GetTokenInformation(token,TokenUser,NULL,0,&size);
+    if (!size) { error=GetLastError();goto done; }
+    user=malloc(size);
+    if (!user) { error=ERROR_NOT_ENOUGH_MEMORY;goto done; }
+    if (!GetTokenInformation(token,TokenUser,user,size,&size)) { error=GetLastError();goto done; }
+    error=GetSecurityInfo(file,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,NULL,NULL,&previous,NULL,&descriptor);
+    if (error || !previous) goto done;
+    EXPLICIT_ACCESSW access={0};
+    access.grfAccessPermissions=FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE;
+    access.grfAccessMode=GRANT_ACCESS;
+    access.grfInheritance=NO_INHERITANCE;
+    access.Trustee.TrusteeForm=TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType=TRUSTEE_IS_USER;
+    access.Trustee.ptstrName=(LPWSTR)user->User.Sid;
+    error=SetEntriesInAclW(1,&access,previous,&updated);
+    if (!error) error=SetSecurityInfo(file,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,NULL,NULL,updated,NULL);
+done:
+    if (updated) LocalFree(updated);
+    if (descriptor) LocalFree(descriptor);
+    free(user);
+    if (token) CloseHandle(token);
+    if (file!=INVALID_HANDLE_VALUE) CloseHandle(file);
+    return error;
+}
+
 static BOOL save_vm_list(void)
 {
     if (g_config_load_failed) return FALSE;
@@ -622,14 +750,12 @@ static BOOL save_vm_list(void)
         return FALSE;
     }
 
-    if (g_last_iso_path[0] != L'\0' || g_suppress_tray_warn) {
-        fwprintf(f, L"[Settings]\n");
-        if (g_last_iso_path[0] != L'\0')
-            fwprintf(f, L"LastIsoPath=%s\n", g_last_iso_path);
-        if (g_suppress_tray_warn)
-            fwprintf(f, L"SuppressTrayWarn=1\n");
-        fwprintf(f, L"\n");
-    }
+    fwprintf(f, L"[Settings]\nApiPort=%d\n", g_api_port);
+    if (g_last_iso_path[0] != L'\0')
+        fwprintf(f, L"LastIsoPath=%s\n", g_last_iso_path);
+    if (g_suppress_tray_warn)
+        fwprintf(f, L"SuppressTrayWarn=1\n");
+    fwprintf(f, L"\n");
 
     for (i = 0; i < g_template_count; i++) {
         fwprintf(f, L"[Template]\n");
@@ -654,7 +780,6 @@ static BOOL save_vm_list(void)
         fwprintf(f, L"ImagePath=%s\n", VM_AT(i).image_path);
         fwprintf(f, L"VhdxPath=%s\n", VM_AT(i).vhdx_path);
         fwprintf(f, L"RamMB=%lu\n", VM_AT(i).ram_mb);
-        fwprintf(f, L"HddGB=%lu\n", VM_AT(i).hdd_gb);
         fwprintf(f, L"CpuCores=%lu\n", VM_AT(i).cpu_cores);
         fwprintf(f, L"GpuMode=%d\n", VM_AT(i).gpu_mode);
         fwprintf(f, L"GpuName=%s\n", VM_AT(i).gpu_name);
@@ -685,11 +810,20 @@ static BOOL save_vm_list(void)
             fwprintf(f, L"SshPubKey=%s\n", VM_AT(i).ssh_pubkey);
         if (VM_AT(i).install_complete)
             fwprintf(f, L"InstallComplete=1\n");
+        if (VM_AT(i).legacy_disk_resize_supported)
+            fwprintf(f, L"DiskResizeSupported=1\n");
         fwprintf(f, L"\n");
     }
 
     BOOL ok = !ferror(f) && fflush(f) == 0 && _commit(_fileno(f)) == 0;
     if (fclose(f) != 0) ok = FALSE;
+    if (ok) {
+        DWORD error=config_allow_user_write(temporary);
+        if (error) {
+            asb_log(L"Cannot grant the current user write access to VM configuration (%lu).",error);
+            ok=FALSE;
+        }
+    }
     if (ok && MoveFileExW(temporary, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         return TRUE;
     DeleteFileW(temporary);
@@ -701,7 +835,7 @@ static BOOL save_vm_list(void)
 
 /* A VM named "snapshots" is a normal VM folder. Only generated branch/frozen
    filenames identify a disk in the snapshots subfolder. */
-static BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
+BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
 {
     wchar_t *slash;
     BOOL branch;
@@ -720,6 +854,13 @@ static BOOL get_vm_disk_root(const wchar_t *disk_path, wchar_t *out)
     return wcslen(out) > 3;
 }
 
+static void refresh_disk_size(const wchar_t *path, DWORD *hdd_gb)
+{
+    ULONGLONG bytes;
+    if (SUCCEEDED(vhdx_get_virtual_size(path, &bytes)))
+        *hdd_gb = (DWORD)((bytes + ((1ULL << 30) - 1)) >> 30);
+}
+
 static void load_vm_list(void)
 {
     wchar_t path[MAX_PATH];
@@ -735,6 +876,9 @@ static void load_vm_list(void)
     wchar_t record_ids[ASB_MAX_VMS][ASB_TEMPLATE_ID_TEXT_SIZE]={0};
 
     get_config_path(path, MAX_PATH);
+    DWORD access_error=config_allow_user_write(path);
+    if (access_error && access_error!=ERROR_FILE_NOT_FOUND && access_error!=ERROR_PATH_NOT_FOUND)
+        asb_log(L"Cannot grant the current user write access to VM configuration (%lu).",access_error);
     if (_wfopen_s(&f, path, L"rb") != 0 || !f) return;
     (void)fread(bom, 1, sizeof(bom), f);
     fclose(f);
@@ -796,6 +940,8 @@ static void load_vm_list(void)
                 wcscpy_s(g_last_iso_path, MAX_PATH, line + 12);
             else if (wcsncmp(line, L"SuppressTrayWarn=", 17) == 0)
                 g_suppress_tray_warn = (_wtoi(line + 17) != 0);
+            else if (wcsncmp(line, L"ApiPort=", 8) == 0)
+                g_api_port = asb_api_parse_port(line + 8);
             continue;
         }
 
@@ -857,6 +1003,10 @@ static void load_vm_list(void)
             wcsncpy_s(vm->ssh_pubkey, 512, line + 10, _TRUNCATE);
         else if (wcsncmp(line, L"InstallComplete=", 16) == 0)
             vm->install_complete = (_wtoi(line + 16) != 0);
+        else if (wcscmp(line, L"DiskResizeSupported=1") == 0) {
+            vm->disk_resize_supported = TRUE;
+            vm->legacy_disk_resize_supported = TRUE;
+        }
     }
 
     fclose(f);
@@ -871,9 +1021,9 @@ static void load_vm_list(void)
             wchar_t snap_dir[MAX_PATH];
             VM_AT(i).handle = NULL;
             VM_AT(i).running = FALSE;
+            refresh_disk_size(VM_AT(i).vhdx_path, &VM_AT(i).hdd_gb);
             if (resolve_vm_gpu_selection(&VM_AT(i))) gpu_changed = TRUE;
-            if (vm_load_state_json(VM_AT(i).vhdx_path))
-                VM_AT(i).install_complete = TRUE;
+            load_vm_state_json(&VM_AT(i));
             if (get_vm_disk_root(VM_AT(i).vhdx_path, snap_dir) &&
                 wcslen(snap_dir) + 10 < MAX_PATH) {
                 wcscat_s(snap_dir, MAX_PATH, L"\\snapshots");
@@ -1038,6 +1188,7 @@ static void asb_hcs_state_changed(VmInstance *instance, DWORD event)
                (snapshot/branch revert), so "deployed" is only valid per boot.
                The guest-side write is idempotent. */
             instance->ssh_key_deployed = FALSE;
+            asb_file_forget(instance->unique_id);
             asb_headless_forget(instance->unique_id);
             hcs_stop_monitor(instance);
             vm_ssh_proxy_stop(instance);
@@ -1113,6 +1264,7 @@ static BOOL another_vm_uses_network_mode(const VmInstance *self, int mode)
         if (!v->running && !v->starting && !v->building_vhdx) continue;
         if (v->network_cleaned) continue;
         if (v->network_mode != mode) continue;
+        if (mode == NET_EXTERNAL && hcn_is_switch_target(v->net_adapter)) continue;
         return TRUE;
     }
     return FALSE;
@@ -1232,6 +1384,53 @@ static HRESULT try_endpoint_with_retry(const GUID *net_id, GUID *ep_id,
     return hr;
 }
 
+static HRESULT connect_vm_network(VmInstance *vm, VmConfig *config,
+                                  GUID *network_id, GUID *endpoint_id,
+                                  wchar_t endpoint_guid[64], BOOL creating)
+{
+    int mode = config->network_mode;
+    HRESULT hr;
+    if (mode == NET_NONE) return S_OK;
+    if (!vm) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+
+    if (mode == NET_NAT && allocate_nat_ip(vm)) {
+        asb_log(L"Allocated NAT IP %S for \"%s\".", vm->nat_ip, config->name);
+        save_vm_list();
+    }
+
+    switch (mode) {
+    case NET_NAT:      hr = hcn_create_nat_network(network_id); break;
+    case NET_INTERNAL: hr = hcn_create_internal_network(network_id); break;
+    case NET_EXTERNAL: hr = hcn_prepare_external_network(network_id, vm->net_adapter); break;
+    default:           return E_INVALIDARG;
+    }
+    if (SUCCEEDED(hr)) {
+        hr = try_endpoint_with_retry(network_id, endpoint_id, endpoint_guid, 64,
+                                    vm->nat_ip, sizeof(vm->nat_ip), mode == NET_NAT,
+                                    config->mac_address);
+        if (SUCCEEDED(hr)) {
+            if (mode == NET_NAT) save_vm_list();
+            return hr;
+        }
+    }
+
+    if (mode == NET_EXTERNAL) {
+        EnterCriticalSection(&g_cs);
+        vm->network_mode = NET_NONE;
+        vm->net_adapter[0] = L'\0';
+        LeaveCriticalSection(&g_cs);
+        save_vm_list();
+    } else if (!creating) {
+        return hr;
+    }
+    asb_log(L"Warning: Network failed (0x%08X). Continuing without.", hr);
+    config->network_mode = NET_NONE;
+    ZeroMemory(network_id, sizeof(*network_id));
+    ZeroMemory(endpoint_id, sizeof(*endpoint_id));
+    endpoint_guid[0] = L'\0';
+    return S_OK;
+}
+
 /* ---- Background VM start thread ---- */
 
 typedef struct {
@@ -1239,7 +1438,6 @@ typedef struct {
     VmConfig   config;
     GUID       network_id;
     GUID       endpoint_id;
-    int        network_mode;
 } StartVmArgs;
 
 static DWORD WINAPI start_vm_thread(LPVOID param)
@@ -1249,60 +1447,19 @@ static DWORD WINAPI start_vm_thread(LPVOID param)
     HRESULT hr;
     wchar_t endpoint_guid_str[64] = { 0 };
 
-    /* Allocate NAT IP before endpoint creation (only for NAT mode) */
-    if (args->network_mode == NET_NAT) {
-        if (allocate_nat_ip(vm)) {
-            asb_log(L"Allocated NAT IP %S for \"%s\".", vm->nat_ip, vm->name);
-            save_vm_list();
-        } else {
-            asb_log(L"Warning: NAT IP pool exhausted.");
-        }
+    hr = connect_vm_network(vm, &args->config, &args->network_id, &args->endpoint_id,
+                            endpoint_guid_str, FALSE);
+    if (FAILED(hr)) {
+        asb_log(L"Error: Network unavailable (0x%08X).", hr);
+        vm->starting = FALSE;
+        notify_state(vm_handle(vm), FALSE, g_state_ud);
+        free(args);
+        return 1;
     }
+    vm->network_id = args->network_id;
+    vm->endpoint_id = args->endpoint_id;
 
-    if (args->network_mode != NET_NONE) {
-        switch (args->network_mode) {
-        case NET_NAT:      hr = hcn_create_nat_network(&args->network_id); break;
-        case NET_INTERNAL: hr = hcn_create_internal_network(&args->network_id); break;
-        case NET_EXTERNAL: hr = hcn_create_external_network(&args->network_id, args->vm->net_adapter); break;
-        default:           hr = E_INVALIDARG; break;
-        }
-        if (SUCCEEDED(hr)) {
-            hr = try_endpoint_with_retry(&args->network_id, &args->endpoint_id,
-                                          endpoint_guid_str, 64,
-                                          vm->nat_ip, sizeof(vm->nat_ip),
-                                          args->network_mode == NET_NAT,
-                                          vm->mac_address);
-            if (SUCCEEDED(hr) && args->network_mode == NET_NAT) save_vm_list();
-            if (FAILED(hr)) {
-                asb_log(L"Error: Network endpoint failed (0x%08X).", hr);
-                vm->starting = FALSE;
-                notify_state(vm_handle(vm), FALSE, g_state_ud);
-                free(args); return 1;
-            }
-            vm->network_id = args->network_id;
-            vm->endpoint_id = args->endpoint_id;
-        } else {
-            asb_log(L"Error: Network unavailable (0x%08X).", hr);
-            vm->starting = FALSE;
-            notify_state(vm_handle(vm), FALSE, g_state_ud);
-            free(args); return 1;
-        }
-    }
-
-    if (args->config.gpu_mode == GPU_DEFAULT) {
-        gpu_get_driver_shares(&g_gpu_list, &args->config.gpu_shares);
-        /* For Linux guests, also expose the host's lxss\lib so the
-         * Linux agent mounts it at /usr/lib/wsl/lib alongside the
-         * per-GPU driver shares. Windows guests have no use for it. */
-        if (_wcsicmp(args->config.os_type, L"Linux") == 0)
-            gpu_append_lxsslib_share(&args->config.gpu_shares);
-        else if (_wcsicmp(args->config.os_type, L"Windows") == 0) {
-            gpu_append_amd_gl_vk_driver_shares(&g_gpu_list, &args->config.gpu_shares);
-            gpu_append_nvidia_drs_share(&g_gpu_list, &args->config.gpu_shares);
-            gpu_append_nvidia_graphics_shim_share(&g_gpu_list, &args->config.gpu_shares);
-            prepare_gl_layers_share(&args->config.gpu_shares);
-        }
-    }
+    prepare_gpu_driver_shares(&args->config, TRUE);
 
     asb_log(L"Re-creating HCS compute system for \"%s\"...", vm->name);
     hr = (endpoint_guid_str[0] != L'\0')
@@ -1355,8 +1512,6 @@ typedef struct {
     wchar_t  endpoint_guid[64];
     GUID     network_id;
     GUID     endpoint_id;
-    BOOL     has_network;
-    wchar_t  net_adapter[256];
     HRESULT  result;
     wchar_t  error_msg[512];
     VmInstance *vm_inst;
@@ -1372,9 +1527,8 @@ static BOOL template_copy_cancelled(VhdxCreateArgs *args)
         WaitForSingleObject(args->template_copy->cancel_event, 0) != WAIT_OBJECT_0) return FALSE;
     args->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     wcscpy_s(args->error_msg, 512, L"Template instance creation cancelled");
-    if (args->has_network) {
+    if (args->endpoint_guid[0]) {
         hcn_delete_endpoint(&args->endpoint_id);
-        args->has_network = FALSE;
         args->endpoint_guid[0] = L'\0';
     }
     return TRUE;
@@ -1436,7 +1590,7 @@ static DWORD WINAPI vhdx_create_thread(LPVOID param)
             args->result = iso_create_instance_resources(args->config.resources_iso_path,
                 args->config.name, args->config.admin_user, args->config.admin_pass,
                 res_dir, args->config.ssh_enabled, args->config.network_mode == NET_NAT,
-                args->language);
+                args->language, args->input_locale);
         }
         if (FAILED(args->result)) {
             swprintf_s(args->error_msg, 512, L"Template instance preparation failed (0x%08X)", args->result);
@@ -1619,43 +1773,12 @@ static DWORD WINAPI vhdx_create_thread(LPVOID param)
 disk_ready:
     if (template_copy_cancelled(args)) goto done;
 
-    /* Allocate NAT IP before endpoint creation.
-       args->vm_inst isn't set yet (HCS VM not created), so allocate
-       into the g_vms[] entry directly via vm_index. */
-    VmInstance *network_vm = asb_find_vm_by_id(args->vm_unique_id);
-    if (args->config.network_mode == NET_NAT && network_vm) {
-        if (allocate_nat_ip(network_vm)) {
-            asb_log(L"Allocated NAT IP %S for new VM.", network_vm->nat_ip);
-            save_vm_list();
-        }
-    }
-
-    /* Network */
-    if (args->config.network_mode != NET_NONE) {
-        char *nat_ip = network_vm ? network_vm->nat_ip : NULL;
-        switch (args->config.network_mode) {
-        case NET_NAT:      hr = hcn_create_nat_network(&args->network_id); break;
-        case NET_INTERNAL: hr = hcn_create_internal_network(&args->network_id); break;
-        case NET_EXTERNAL: hr = hcn_create_external_network(&args->network_id, args->net_adapter); break;
-        default:           hr = E_INVALIDARG; break;
-        }
-        if (SUCCEEDED(hr)) {
-            BOOL is_nat = (args->config.network_mode == NET_NAT);
-            size_t ip_size = network_vm ? sizeof(network_vm->nat_ip) : 0;
-            hr = try_endpoint_with_retry(&args->network_id, &args->endpoint_id,
-                                          args->endpoint_guid, 64,
-                                          nat_ip, ip_size, is_nat,
-                                          args->config.mac_address);
-            if (SUCCEEDED(hr)) {
-                args->has_network = TRUE;
-                if (is_nat) save_vm_list();
-            }
-            /* If endpoint create fails, leave the network alone - it may be
-               shared with other VMs. Orphan networks are cleaned up at next
-               launch by hcn_cleanup_stale_networks(). */
-        }
-        if (FAILED(hr))
-            args->config.network_mode = NET_NONE;
+    hr = connect_vm_network(asb_find_vm_by_id(args->vm_unique_id), &args->config,
+                            &args->network_id, &args->endpoint_id, args->endpoint_guid, TRUE);
+    if (FAILED(hr)) {
+        args->result = hr;
+        swprintf_s(args->error_msg, 512, L"Could not connect VM networking (0x%08X)", hr);
+        goto done;
     }
 
     args->config.image_path[0] = L'\0';
@@ -1667,6 +1790,10 @@ disk_ready:
         VmInstance temp_inst;
         ZeroMemory(&temp_inst, sizeof(temp_inst));
 
+        if (_wcsicmp(args->config.os_type, L"Windows") == 0) {
+            prepare_gpu_driver_shares(&args->config, TRUE);
+            if (template_copy_cancelled(args)) goto done;
+        }
         hr = (args->endpoint_guid[0] != L'\0')
             ? hcs_create_vm_with_endpoint(&args->config, args->endpoint_guid, &temp_inst)
             : hcs_create_vm(&args->config, &temp_inst);
@@ -1676,9 +1803,8 @@ disk_ready:
             /* HCS rejected the VM after we already created the HCN endpoint.
                Free the endpoint so its IP reservation doesn't leak into the
                next attempt as a phantom HCN_E_ADDR_INVALID_OR_RESERVED. */
-            if (args->has_network) {
+            if (args->endpoint_guid[0]) {
                 hcn_delete_endpoint(&args->endpoint_id);
-                args->has_network = FALSE;
                 args->endpoint_guid[0] = L'\0';
             }
             goto done;
@@ -1695,9 +1821,8 @@ disk_ready:
             hcs_close_vm(&temp_inst);
             /* VM created but failed to start. Free the endpoint so its
                IP reservation doesn't leak into the next attempt. */
-            if (args->has_network) {
+            if (args->endpoint_guid[0]) {
                 hcn_delete_endpoint(&args->endpoint_id);
-                args->has_network = FALSE;
                 args->endpoint_guid[0] = L'\0';
             }
             goto done;
@@ -1748,8 +1873,10 @@ done:
                     inst->handle = heap_inst->handle;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
+                    asb_file_activate(inst->unique_id,&inst->runtime_id);
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
+                    memcpy(&inst->gpu_shares, &heap_inst->gpu_shares, sizeof(inst->gpu_shares));
                     update_vm_gpu_name(inst);
                     inst->network_mode = heap_inst->network_mode;
                     inst->network_id = args->network_id;
@@ -1810,92 +1937,6 @@ done:
     return 0;
 }
 
-/* ---- Generate staging manifest for the Ubuntu direct-ISO->VHDX flow.
- *
- * 1. Calls stage_linux_agent_and_extras to populate <staging>/extras/
- *    with the full set of agent ELFs, kernel modules, DKMS source trees,
- *    systemd units, modprobe.d/modules-load.d, wsl-mesa, wsl-deps.
- *
- * 2. Walks <staging>/extras/ recursively and writes one tab-separated
- *    line per file to the manifest:
- *
- *        <host absolute path>\t/opt/appsandbox/<relative path>
- *
- *    iso-patch's stage_manifest_into_rootfs reads this and writes each
- *    file into the ext4 rootfs via ext4_writer_add_file.
- *
- *    Forward slashes used in the rootfs destination (Linux convention).
- *    Parent directories handled by iso-patch's ext4_mkdir_p.
- *
- * Returns the count of files staged, or -1 on error. */
-static int write_manifest_walk_dir(FILE *f,
-                                   const wchar_t *abs_dir,
-                                   const char *rootfs_rel_prefix)
-{
-    WIN32_FIND_DATAW fd;
-    wchar_t pattern[MAX_PATH];
-    int count = 0;
-    swprintf_s(pattern, MAX_PATH, L"%s\\*", abs_dir);
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' ||
-            (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) continue;
-        wchar_t abs_path[MAX_PATH];
-        swprintf_s(abs_path, MAX_PATH, L"%s\\%s", abs_dir, fd.cFileName);
-        /* Convert wide filename -> utf8 for the rootfs-side path. */
-        char fn_utf8[260];
-        WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1,
-                            fn_utf8, sizeof(fn_utf8), NULL, NULL);
-        char rootfs_rel[1024];
-        snprintf(rootfs_rel, sizeof(rootfs_rel), "%s/%s",
-                 rootfs_rel_prefix, fn_utf8);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            count += write_manifest_walk_dir(f, abs_path, rootfs_rel);
-        } else {
-            /* manifest line: <host path>\t<rootfs path>\n */
-            fwprintf(f, L"%s\t", abs_path);
-            /* Write rootfs path as wide for utf-8-bom-safe round-trip. */
-            wchar_t rootfs_wide[1024];
-            MultiByteToWideChar(CP_UTF8, 0, rootfs_rel, -1,
-                                rootfs_wide, 1024);
-            fwprintf(f, L"%s\n", rootfs_wide);
-            count++;
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return count;
-}
-
-/* Write a small utf-8 file at <staging>\<basename>, and append a manifest
-   line mapping it into the rootfs at <rootfs_path>. Returns 1 on success,
-   0 on failure (and logs). Content is written WITHOUT a trailing newline
-   so the firstboot script can read it back unchanged. */
-static int stage_marker_file(FILE *manifest_f, const wchar_t *staging,
-                             const wchar_t *basename,
-                             const char *content, size_t content_len,
-                             const wchar_t *rootfs_path)
-{
-    wchar_t host[MAX_PATH];
-    swprintf_s(host, MAX_PATH, L"%s\\%s", staging, basename);
-    HANDLE h = CreateFileW(host, GENERIC_WRITE, 0, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) {
-        asb_log(L"WARN: could not create marker on host: %s", basename);
-        return 0;
-    }
-    if (content_len > 0) {
-        DWORD wr = 0;
-        if (!WriteFile(h, content, (DWORD)content_len, &wr, NULL) || wr != content_len) {
-            CloseHandle(h);
-            asb_log(L"Error: could not write marker on host: %s", basename);
-            return 0;
-        }
-    }
-    CloseHandle(h);
-    return fwprintf(manifest_f, L"%s\t%s\n", host, rootfs_path) >= 0;
-}
-
 /* ====================================================================
  * Host locale / keyboard / timezone detection + Windows->Linux mapping
  *
@@ -1911,134 +1952,20 @@ static int stage_marker_file(FILE *manifest_f, const wchar_t *staging,
  * the squashfs offline, so they always match the host.
  * ==================================================================== */
 
-/* Map a BCP-47 tag (e.g. "en-GB", "zh-Hans-CN", "ja-JP") to a Linux
- * locale string ("en_GB.UTF-8"). Returns the en_US.UTF-8 fallback when
- * the primary language subtag is not one of the 8 preinstalled langs. */
-static void win_locale_to_linux(const wchar_t *bcp47, char *out, size_t out_sz)
-{
-    static const wchar_t *supported[] = {
-        L"de", L"en", L"es", L"fr", L"it", L"pt", L"ru", L"zh"
-    };
-    /* Default region per language when the host tag carries no region. */
-    static const struct { const wchar_t *lang; const char *loc; } defloc[] = {
-        { L"de", "de_DE" }, { L"en", "en_US" }, { L"es", "es_ES" },
-        { L"fr", "fr_FR" }, { L"it", "it_IT" }, { L"pt", "pt_PT" },
-        { L"ru", "ru_RU" }, { L"zh", "zh_CN" },
-    };
-
-    strcpy_s(out, out_sz, "en_US.UTF-8");
-    if (!bcp47 || !bcp47[0]) return;
-
-    /* Split into up to 4 subtags. */
-    wchar_t buf[64];
-    wcsncpy_s(buf, 64, bcp47, _TRUNCATE);
-    wchar_t lang[16] = L"", script[16] = L"", region[16] = L"";
-    {
-        wchar_t *ctx = NULL;
-        wchar_t *tok = wcstok_s(buf, L"-", &ctx);
-        if (tok) { wcsncpy_s(lang, 16, tok, _TRUNCATE); _wcslwr_s(lang, 16); }
-        while ((tok = wcstok_s(NULL, L"-", &ctx)) != NULL) {
-            size_t l = wcslen(tok);
-            if (l == 4) { wcsncpy_s(script, 16, tok, _TRUNCATE); }       /* script */
-            else if (l == 2 || l == 3) { wcsncpy_s(region, 16, tok, _TRUNCATE);
-                                         _wcsupr_s(region, 16); }        /* region */
-        }
-    }
-    if (!lang[0]) return;
-
-    /* Gate on the 8 supported languages. */
-    int ok = 0;
-    for (int i = 0; i < (int)(sizeof(supported)/sizeof(supported[0])); i++)
-        if (_wcsicmp(lang, supported[i]) == 0) { ok = 1; break; }
-    if (!ok) return;  /* keep en_US.UTF-8 fallback */
-
-    /* Chinese needs script->region resolution (zh_CN vs zh_TW etc.). */
-    if (_wcsicmp(lang, L"zh") == 0) {
-        const char *loc = "zh_CN";
-        if (region[0]) {
-            if      (!_wcsicmp(region, L"TW")) loc = "zh_TW";
-            else if (!_wcsicmp(region, L"HK")) loc = "zh_HK";
-            else if (!_wcsicmp(region, L"SG")) loc = "zh_SG";
-            else                               loc = "zh_CN";
-        } else if (script[0]) {
-            loc = (!_wcsicmp(script, L"Hant")) ? "zh_TW" : "zh_CN";
-        }
-        strcpy_s(out, out_sz, loc);
-        strcat_s(out, out_sz, ".UTF-8");
-        return;
-    }
-
-    if (region[0]) {
-        char lang_a[16], region_a[16];
-        WideCharToMultiByte(CP_UTF8, 0, lang, -1, lang_a, sizeof(lang_a), NULL, NULL);
-        WideCharToMultiByte(CP_UTF8, 0, region, -1, region_a, sizeof(region_a), NULL, NULL);
-        snprintf(out, out_sz, "%s_%s.UTF-8", lang_a, region_a);
-    } else {
-        for (int i = 0; i < (int)(sizeof(defloc)/sizeof(defloc[0])); i++)
-            if (_wcsicmp(lang, defloc[i].lang) == 0) {
-                snprintf(out, out_sz, "%s.UTF-8", defloc[i].loc);
-                break;
-            }
-    }
-}
-
-/* Map a Windows keyboard input-language id (LOWORD of an HKL) to an XKB
- * layout. Never gated — all layouts ship in xkb-data. Fallback "us". */
-static void langid_to_xkb(WORD langid, char *out, size_t out_sz)
-{
-    static const struct { WORD id; const char *xkb; } map[] = {
-        { 0x0409, "us" }, { 0x0809, "gb" }, { 0x0c09, "us" }, /* en-AU->us */
-        { 0x0407, "de" }, { 0x0c07, "at" }, { 0x0807, "ch" },
-        { 0x040c, "fr" }, { 0x0c0c, "ca" }, { 0x080c, "be" }, { 0x100c, "ch" },
-        { 0x0410, "it" }, { 0x0810, "ch" },
-        { 0x040a, "es" }, { 0x080a, "latam" }, { 0x0c0a, "es" },
-        { 0x0416, "br" }, { 0x0816, "pt" },
-        { 0x0411, "jp" }, { 0x0412, "kr" },
-        { 0x0804, "cn" }, { 0x0404, "tw" }, { 0x0c04, "cn" }, { 0x1404, "cn" },
-        { 0x0419, "ru" }, { 0x0415, "pl" },
-        { 0x0413, "nl" }, { 0x0813, "be" },
-        { 0x041d, "se" }, { 0x0414, "no" }, { 0x0406, "dk" }, { 0x040b, "fi" },
-        { 0x0405, "cz" }, { 0x040e, "hu" }, { 0x041f, "tr" },
-        { 0x0401, "ara" }, { 0x040d, "il" }, { 0x041e, "th" },
-        { 0x0422, "ua" }, { 0x0418, "ro" }, { 0x0408, "gr" },
-        { 0x0402, "bg" }, { 0x041a, "hr" }, { 0x041b, "sk" }, { 0x0424, "si" },
-        { 0x0425, "ee" }, { 0x0426, "lv" }, { 0x0427, "lt" },
-    };
-    strcpy_s(out, out_sz, "us");
-    for (int i = 0; i < (int)(sizeof(map)/sizeof(map[0])); i++)
-        if (map[i].id == langid) { strcpy_s(out, out_sz, map[i].xkb); return; }
-    /* Fall back on the primary language id (low 10 bits) for unlisted
-     * sublang variants. */
-    WORD prim = (WORD)(langid & 0x3ff);
-    for (int i = 0; i < (int)(sizeof(map)/sizeof(map[0])); i++)
-        if ((WORD)(map[i].id & 0x3ff) == prim) { strcpy_s(out, out_sz, map[i].xkb); return; }
-}
-
 static void host_keyboard_to_linux(DWORD klid, WORD language,
                                    char *layout, size_t layout_sz,
                                    char *variant, size_t variant_sz,
                                    char *input_method, size_t input_method_sz)
 {
-    static const struct { DWORD klid; const char *layout, *variant; } variants[] = {
-        { 0x00010409, "us", "dvorak" }, { 0x00020409, "us", "intl" },
-        { 0x00000452, "gb", "extd" }, { 0x0000100c, "ch", "fr" },
-        { 0x00001009, "ca", "" }, { 0x00000c0c, "ca", "fr-legacy" },
-        { 0x00011009, "ca", "multix" }, { 0x0001041f, "tr", "f" },
-        { 0x00010419, "ru", "typewriter" }, { 0x00010405, "cz", "qwerty" },
-        { 0x00010415, "pl", "qwertz" }, { 0x00010410, "it", "ibm" },
-    };
-    langid_to_xkb((WORD)klid, layout, layout_sz);
-    variant[0] = input_method[0] = '\0';
-    for (int i = 0; i < ARRAYSIZE(variants); i++) {
-        if (variants[i].klid == klid) {
-            strcpy_s(layout, layout_sz, variants[i].layout);
-            strcpy_s(variant, variant_sz, variants[i].variant);
-            break;
-        }
-    }
+    const char *xkb_variant;
+    const char *xkb_layout = asb_linux_xkb_layout(klid, &xkb_variant);
+    strcpy_s(layout, layout_sz, xkb_layout);
+    strcpy_s(variant, variant_sz, xkb_variant);
+    input_method[0] = '\0';
     switch (PRIMARYLANGID(language)) {
     case LANG_CHINESE:
         strcpy_s(layout, layout_sz, "us");
+        variant[0] = '\0';
         strcpy_s(input_method, input_method_sz,
                  language == 0x0804 || language == 0x1004 ? "libpinyin" : "chewing");
         break;
@@ -2048,6 +1975,7 @@ static void host_keyboard_to_linux(DWORD klid, WORD language,
         /* Japanese IME supports both JIS and US physical keyboards. */
         strcpy_s(layout, layout_sz,
                  MapVirtualKeyExW(0x1a, MAPVK_VSC_TO_VK_EX, keyboard) == VK_OEM_3 ? "jp" : "us");
+        variant[0] = '\0';
         strcpy_s(input_method, input_method_sz, "mozc-jp");
         break;
     }
@@ -2135,10 +2063,10 @@ static void detect_host_locale_settings(char *locale, size_t locale_sz,
     /* Locale (gated). */
     {
         wchar_t name[LOCALE_NAME_MAX_LENGTH] = L"";
+        char tag[LOCALE_NAME_MAX_LENGTH] = "";
         if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0)
-            win_locale_to_linux(name, locale, locale_sz);
-        else
-            strcpy_s(locale, locale_sz, "en_US.UTF-8");
+            WideCharToMultiByte(CP_UTF8, 0, name, -1, tag, sizeof(tag), NULL, NULL);
+        asb_linux_locale_from_tag(tag, locale, locale_sz);
         asb_log(L"Host locale: %s -> %hs", name[0] ? name : L"(none)", locale);
     }
     /* Keyboard (not gated). */
@@ -2164,334 +2092,6 @@ static void detect_host_locale_settings(char *locale, size_t locale_sz,
     }
 }
 
-static int generate_vhdx_manifest_ubuntu(const wchar_t *manifest_path,
-                                         const wchar_t *staging,
-                                         const wchar_t *res_dir,
-                                         BOOL ssh_enabled,
-                                         const wchar_t *admin_user,
-                                         const char *admin_pw_hash,
-                                         const char *host_locale,
-                                         const char *host_xkb,
-                                         const char *host_variant,
-                                         const char *host_input_method,
-                                         const char *host_tz,
-                                         const wchar_t *vm_name)
-{
-    wchar_t extras[MAX_PATH];
-    if (!admin_user || !admin_user[0] || !admin_pw_hash || !admin_pw_hash[0]) {
-        asb_log(L"Error: Linux username and password hash are required.");
-        return -1;
-    }
-    CreateDirectoryW(staging, NULL);
-    /* Populate staging\extras\ with the full agent + module + units tree. */
-    stage_linux_agent_and_extras(staging, res_dir, ssh_enabled);
-
-    swprintf_s(extras, MAX_PATH, L"%s\\extras", staging);
-    if (GetFileAttributesW(extras) == INVALID_FILE_ATTRIBUTES) {
-        asb_log(L"Linux extras dir was not created: %s", extras);
-        return -1;
-    }
-
-    FILE *f = NULL;
-    if (_wfopen_s(&f, manifest_path, L"w, ccs=UTF-8") != 0 || !f) {
-        asb_log(L"Failed to open Linux manifest for write: %s", manifest_path);
-        return -1;
-    }
-    /* Walk extras\ -> /opt/appsandbox/ */
-    int n = write_manifest_walk_dir(f, extras, "/opt/appsandbox");
-
-    /* Both account markers are required; do not build a guest that would use
-       firstboot's placeholder credentials because either marker is missing. */
-    {
-        char user_utf8[128];
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, admin_user, -1,
-                                 user_utf8, sizeof(user_utf8), NULL, NULL) ||
-            !stage_marker_file(f, staging, L"admin-user.marker",
-                                user_utf8, strlen(user_utf8),
-                                L"/etc/appsandbox-admin-user") ||
-            !stage_marker_file(f, staging, L"admin-hash.marker",
-                                admin_pw_hash, strlen(admin_pw_hash),
-                                L"/etc/appsandbox-admin-hash")) {
-            asb_log(L"Error: failed to stage Linux account credentials.");
-            fclose(f);
-            return -1;
-        }
-        n += 2;
-        asb_log(L"Linux admin: staged user=%s + $6$ hash marker", admin_user);
-    }
-
-    if (ssh_enabled) {
-        /* Zero-byte marker the firstboot keys on to install + enable
-         * openssh-server. */
-        n += stage_marker_file(f, staging, L"ssh-enabled.marker",
-                               NULL, 0, L"/etc/appsandbox-ssh-enabled");
-        asb_log(L"ssh_enabled: staged /etc/appsandbox-ssh-enabled marker");
-    }
-
-    /* Host-derived locale / keyboard / timezone. firstboot STEP 3 + 4
-     * read these; absent markers fall back to en_US.UTF-8 / us / Etc/UTC. */
-    if (host_locale && host_locale[0])
-        n += stage_marker_file(f, staging, L"locale.marker",
-                               host_locale, strlen(host_locale),
-                               L"/etc/appsandbox-locale");
-    if (host_xkb && host_xkb[0])
-        n += stage_marker_file(f, staging, L"keyboard.marker",
-                               host_xkb, strlen(host_xkb),
-                               L"/etc/appsandbox-keyboard");
-    if (host_variant && host_variant[0])
-        n += stage_marker_file(f, staging, L"keyboard-variant.marker",
-                               host_variant, strlen(host_variant),
-                               L"/etc/appsandbox-keyboard-variant");
-    if (host_input_method && host_input_method[0])
-        n += stage_marker_file(f, staging, L"input-method.marker",
-                               host_input_method, strlen(host_input_method),
-                               L"/etc/appsandbox-input-method");
-    if (host_tz && host_tz[0])
-        n += stage_marker_file(f, staging, L"timezone.marker",
-                               host_tz, strlen(host_tz),
-                               L"/etc/appsandbox-timezone");
-    asb_log(L"Host regional markers staged: locale=%hs keyboard=%hs tz=%hs",
-            host_locale ? host_locale : "(none)",
-            host_xkb ? host_xkb : "(none)",
-            host_tz ? host_tz : "(none)");
-
-    /* Hostname from the AppSandbox VM name (mirrors the Windows
-     * ComputerName path). The web UI already validates the name to a
-     * legal lowercase RFC-1123 hostname, so we write it verbatim;
-     * firstboot STEP 2 reads it and falls back to "ubuntu" if absent. */
-    if (vm_name && vm_name[0]) {
-        char host_utf8[256];
-        WideCharToMultiByte(CP_UTF8, 0, vm_name, -1,
-                            host_utf8, sizeof(host_utf8), NULL, NULL);
-        n += stage_marker_file(f, staging, L"hostname.marker",
-                               host_utf8, strlen(host_utf8),
-                               L"/etc/appsandbox-hostname");
-        asb_log(L"Linux hostname: staged /etc/appsandbox-hostname = %s", vm_name);
-    }
-
-    {
-        BOOL written = !ferror(f);
-        if (fclose(f) != 0) written = FALSE;
-        if (!written) return -1;
-    }
-    asb_log(L"Linux staging manifest written: %s (%d file(s))", manifest_path, n);
-    return n;
-}
-
-/* ---- Detect the Ubuntu release codename + kernel version from an ISO.
- *
- * Mounts the ISO read-only via VirtDisk, reads:
- *   - the only subdir under <iso>:\dists\        -> codename (e.g. "resolute")
- *   - <iso>:\pool\main\l\linux\linux-image-*-generic_*.deb
- *     -> kernel version (e.g. "7.0.0-14-generic") parsed from filename
- *
- * Returns 0 on success and fills the two output buffers; non-zero on
- * any error (caller logs + skips the build-deps prefetch).
- *
- * Output buffers should be at least 64 wchars each. */
-static int detect_iso_kernel(const wchar_t *iso_path,
-                             wchar_t *codename_out, size_t codename_cap,
-                             wchar_t *kver_out, size_t kver_cap,
-                             HANDLE *iso_out, wchar_t *drive_out)
-{
-    HANDLE iso_handle = INVALID_HANDLE_VALUE;
-    DWORD cdrom_before, cdrom_after, newly;
-    wchar_t iso_drive = 0;
-    int rc = -1;
-
-    codename_out[0] = 0;
-    kver_out[0]     = 0;
-    *iso_out = INVALID_HANDLE_VALUE;
-    *drive_out = 0;
-
-    /* Snapshot current CD-ROM drive letters before mount. */
-    cdrom_before = 0;
-    for (int i = 0; i < 26; i++) {
-        wchar_t root[4]; swprintf_s(root, 4, L"%c:\\", (wchar_t)(L'A' + i));
-        if (GetDriveTypeW(root) == DRIVE_CDROM) cdrom_before |= (1u << i);
-    }
-
-    /* Mount the ISO via VirtDisk. */
-    {
-        VIRTUAL_STORAGE_TYPE st;
-        OPEN_VIRTUAL_DISK_PARAMETERS op;
-        ZeroMemory(&st, sizeof(st));
-        st.DeviceId = VIRTUAL_STORAGE_TYPE_DEVICE_ISO;
-        ZeroMemory(&op, sizeof(op));
-        op.Version = OPEN_VIRTUAL_DISK_VERSION_1;
-
-        if (OpenVirtualDisk(&st, iso_path,
-                            VIRTUAL_DISK_ACCESS_READ,
-                            OPEN_VIRTUAL_DISK_FLAG_NONE,
-                            &op, &iso_handle) != ERROR_SUCCESS) {
-            asb_log(L"detect_iso_kernel: OpenVirtualDisk failed (%lu)",
-                    GetLastError());
-            return -1;
-        }
-        if (AttachVirtualDisk(iso_handle, NULL,
-                              ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY,
-                              0, NULL, NULL) != ERROR_SUCCESS) {
-            asb_log(L"detect_iso_kernel: AttachVirtualDisk failed (%lu)",
-                    GetLastError());
-            CloseHandle(iso_handle);
-            return -1;
-        }
-    }
-
-    /* Wait for the drive letter (≤10 s). */
-    for (int i = 0; i < 20; i++) {
-        cdrom_after = 0;
-        for (int b = 0; b < 26; b++) {
-            wchar_t root[4]; swprintf_s(root, 4, L"%c:\\", (wchar_t)(L'A' + b));
-            if (GetDriveTypeW(root) == DRIVE_CDROM) cdrom_after |= (1u << b);
-        }
-        newly = cdrom_after & ~cdrom_before;
-        if (newly) {
-            for (int b = 0; b < 26; b++) {
-                if (newly & (1u << b)) { iso_drive = (wchar_t)(L'A' + b); break; }
-            }
-            break;
-        }
-        Sleep(500);
-    }
-    if (!iso_drive) {
-        asb_log(L"detect_iso_kernel: ISO mounted but no drive letter");
-        goto cleanup;
-    }
-
-    /* Wait for the filesystem to become accessible (the drive letter
-     * appears before the volume's FS is ready to serve directory
-     * enumeration — without this wait, FindFirstFileW on <drive>:\dists\
-     * returns ERROR_PATH_NOT_FOUND even though the path exists). Same
-     * pattern as ubuntu_vhdx.c's iso mount: poll GetVolumeInformationW
-     * until it succeeds. Up to ~15 s. */
-    {
-        wchar_t root[4]; swprintf_s(root, 4, L"%c:\\", iso_drive);
-        wchar_t vol_label[64];
-        int ready = 0;
-        for (int i = 0; i < 30; i++) {
-            if (GetVolumeInformationW(root, vol_label, 64, NULL, NULL, NULL, NULL, 0)) {
-                ready = 1; break;
-            }
-            Sleep(500);
-        }
-        if (!ready) {
-            asb_log(L"detect_iso_kernel: %c:\\ never became accessible", iso_drive);
-            goto cleanup;
-        }
-    }
-
-    /* 1. Codename: first non-dotfile subdir under <iso>:\dists\ */
-    {
-        wchar_t spec[MAX_PATH];
-        swprintf_s(spec, MAX_PATH, L"%c:\\dists\\*", iso_drive);
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileW(spec, &fd);
-        if (fh == INVALID_HANDLE_VALUE) {
-            asb_log(L"detect_iso_kernel: %c:\\dists\\ not found", iso_drive);
-            goto cleanup;
-        }
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-            if (fd.cFileName[0] == L'.') continue;
-            wcsncpy_s(codename_out, codename_cap, fd.cFileName, _TRUNCATE);
-            break;
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
-        if (!codename_out[0]) {
-            asb_log(L"detect_iso_kernel: no release subdir under dists/");
-            goto cleanup;
-        }
-    }
-
-    /* 2. Kernel version from linux-headers-<X.Y.Z-generic>_*_amd64.deb
-     *    in pool/main/l/linux/. We use linux-headers- not linux-image-
-     *    because the image .deb lives under pool/main/l/linux-signed/
-     *    on signed-kernel Ubuntu releases, but the headers (which we
-     *    need anyway for DKMS builds) are in pool/main/l/linux/ on all
-     *    release flavors. The kver substring is identical.
-     *
-     *    Filename pattern (literal example):
-     *      linux-headers-7.0.0-14-generic_7.0.0-14.14_amd64.deb
-     *
-     *    FindFirstFileW doesn't reliably handle multi-`*` patterns on
-     *    ISO 9660; glob with single wildcard and filter for "-generic_". */
-    {
-        wchar_t spec[MAX_PATH];
-        swprintf_s(spec, MAX_PATH,
-            L"%c:\\pool\\main\\l\\linux\\linux-headers-*.deb", iso_drive);
-        WIN32_FIND_DATAW fd;
-        HANDLE fh = FindFirstFileW(spec, &fd);
-        if (fh == INVALID_HANDLE_VALUE) {
-            asb_log(L"detect_iso_kernel: no linux-headers-*.deb in pool/main/l/linux");
-            goto cleanup;
-        }
-        int found = 0;
-        do {
-            /* Skip the meta-package "linux-headers-X.Y.Z_<ver>_all.deb"
-             * (no "-generic_"). We want the per-flavor headers. */
-            if (!wcsstr(fd.cFileName, L"-generic_")) continue;
-            const wchar_t *p = wcsstr(fd.cFileName, L"linux-headers-");
-            if (!p) continue;
-            p += wcslen(L"linux-headers-");
-            const wchar_t *u = wcschr(p, L'_');
-            if (!u) continue;
-            size_t n = (size_t)(u - p);
-            if (n == 0 || n >= kver_cap) continue;
-            wcsncpy_s(kver_out, kver_cap, p, n);
-            kver_out[n] = 0;
-            found = 1;
-            break;
-        } while (FindNextFileW(fh, &fd));
-        FindClose(fh);
-        if (!found) {
-            asb_log(L"detect_iso_kernel: no linux-headers-*-generic_*.deb found");
-            goto cleanup;
-        }
-    }
-
-    asb_log(L"detect_iso_kernel: codename=%s kver=%s", codename_out, kver_out);
-    *iso_out = iso_handle;
-    *drive_out = iso_drive;
-    iso_handle = INVALID_HANDLE_VALUE;
-    rc = 0;
-
-cleanup:
-    if (iso_handle != INVALID_HANDLE_VALUE) {
-        DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-        CloseHandle(iso_handle);
-    }
-    return rc;
-}
-
-static int spawn_iso_patch_prefetch(const wchar_t *args)
-{
-    wchar_t exe_dir[MAX_PATH];
-    GetModuleFileNameW(g_dll_module, exe_dir, MAX_PATH);
-    { wchar_t *s = wcsrchr(exe_dir, L'\\'); if (s) *s = L'\0'; }
-
-    wchar_t cmdline[2048];
-    swprintf_s(cmdline, 2048,
-        L"\"%s\\iso-patch.exe\" %s", exe_dir, args);
-
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = { 0 };
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        asb_log(L"prefetch: CreateProcess failed (%lu) for: %s",
-                GetLastError(), cmdline);
-        return -1;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD ec = 1;
-    GetExitCodeProcess(pi.hProcess, &ec);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return ec == 0 ? 0 : -1;
-}
-
 /* ---- Run iso-patch.exe --ubuntu-to-vhdx and stream its progress. ----
  *
  * Parallel helper for the Linux flow. Spawns iso-patch.exe, parses
@@ -2499,12 +2099,9 @@ static int spawn_iso_patch_prefetch(const wchar_t *args)
  * progress callback. Same shape as the iso-patch invocation block
  * inside vhdx_create_thread, but for the Ubuntu mode (no LANG: handling).
  */
-static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
-                                     const wchar_t *vhdx_path,
-                                     ULONG hdd_gb,
-                                     const wchar_t *manifest_path,
-                                     UINT64 vm_unique_id,
-                                     wchar_t *error_msg, size_t error_msg_cap)
+static HRESULT run_iso_patch_ubuntu(const wchar_t *arguments,
+                                    AsbVmId vm_unique_id,
+                                    wchar_t *error_msg, size_t error_msg_cap)
 {
     wchar_t exe_dir[MAX_PATH], cmdline[2048];
     wchar_t *slash;
@@ -2519,16 +2116,8 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
 
     GetModuleFileNameW(g_dll_module, exe_dir, MAX_PATH);
     slash = wcsrchr(exe_dir, L'\\'); if (slash) *slash = L'\0';
-
-    if (manifest_path && manifest_path[0]) {
-        swprintf_s(cmdline, 2048,
-            L"\"%s\\iso-patch.exe\" --ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\"",
-            exe_dir, iso_path, vhdx_path, hdd_gb, manifest_path);
-    } else {
-        swprintf_s(cmdline, 2048,
-            L"\"%s\\iso-patch.exe\" --ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu",
-            exe_dir, iso_path, vhdx_path, hdd_gb);
-    }
+    if (swprintf_s(cmdline, ARRAYSIZE(cmdline), L"\"%s\\iso-patch.exe\" %s", exe_dir, arguments) < 0)
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
 
     sa.nLength = sizeof(sa);
     sa.lpSecurityDescriptor = NULL;
@@ -2569,6 +2158,9 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
                     cbuf[ci] = '\0';
                     if (ci > start) {
                         char *line = cbuf + start;
+                        if (strncmp(line, "STATUS:prefetch:", 16) == 0 ||
+                            strncmp(line, "ERROR:prefetch:", 15) == 0)
+                            asb_log(L"iso-patch: %hs", line);
                         if (strncmp(line, "PROGRESS:", 9) == 0) {
                             int pct = atoi(line + 9);
                             /* Match the Windows path exactly: staging flag
@@ -2610,7 +2202,7 @@ static HRESULT run_iso_patch_ubuntu(const wchar_t *iso_path,
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 
-    if (exit_code != 0 && result != S_OK) {
+    if (exit_code != 0) {
         if (error_msg && error_msg[0] == L'\0')
             swprintf_s(error_msg, error_msg_cap, L"iso-patch.exe exited with code %lu", exit_code);
         result = E_FAIL;
@@ -2636,8 +2228,6 @@ typedef struct {
     wchar_t     endpoint_guid[64];
     GUID        network_id;
     GUID        endpoint_id;
-    BOOL        has_network;
-    wchar_t     net_adapter[256];
     HRESULT     result;
     wchar_t     error_msg[512];
     VmInstance *vm_inst;
@@ -2654,7 +2244,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     LinuxCreateArgs *args = (LinuxCreateArgs *)param;
     HRESULT hr;
     wchar_t exe_dir[MAX_PATH], res_dir[MAX_PATH];
-    wchar_t staging[MAX_PATH], manifest[MAX_PATH];
+    wchar_t staging[MAX_PATH], manifest[MAX_PATH], extras[MAX_PATH], args_buf[2048];
     wchar_t *slash;
 
     /* ---- 1. Build the VHDX directly from the Ubuntu ISO via iso-patch.
@@ -2663,7 +2253,6 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
        configuration. ---- */
     asb_log(L"Building Linux VHDX from %s (size=%lu GB)...",
             args->config.image_path, args->config.hdd_gb);
-    DeleteFileW(args->config.vhdx_path);
     /* resources_iso_path is unused for the direct-ISO flow but the field
        still exists in the config; clear it so hcs_vm doesn't try to attach. */
     args->config.resources_iso_path[0] = L'\0';
@@ -2676,7 +2265,6 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     swprintf_s(manifest, MAX_PATH, L"%s\\manifest.txt", staging);
 
     {
-        wchar_t extras[MAX_PATH], args_buf[2048];
         swprintf_s(extras, MAX_PATH, L"%s\\extras", staging);
         CreateDirectoryW(extras, NULL);
 
@@ -2690,7 +2278,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             L"\" --mesa-tag \"" ASB_LINUX_MESA_TAG
             L"\" --dxgkrnl-tag \"" ASB_LINUX_DXGKRNL_TAG L"\" --out-dir \"%s\"",
             extras);
-        if (spawn_iso_patch_prefetch(args_buf) != 0) {
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0))) {
             args->result = E_FAIL;
             wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
                       L"Failed to download the pinned Linux guest dependencies.");
@@ -2698,36 +2286,17 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             goto done;
         }
 
-        /* Prefetch 2: apt build-deps closure from archive.ubuntu.com.
-           Needs (codename, kernel) detected from the ISO. */
-        asb_log(L"Prefetch 2/3: apt build-deps closure...");
-        wchar_t codename[64] = L"", kver[64] = L"";
-        HANDLE iso_handle = INVALID_HANDLE_VALUE;
-        wchar_t iso_drive = 0;
-        if (detect_iso_kernel(args->config.image_path,
-                              codename, ARRAYSIZE(codename),
-                              kver,     ARRAYSIZE(kver),
-                              &iso_handle, &iso_drive) == 0) {
-            wchar_t apt_out[MAX_PATH];
-            swprintf_s(apt_out, MAX_PATH, L"%s\\local-apt-extras", extras);
-            swprintf_s(args_buf, 2048,
-                L"--prefetch-build-deps --codename \"%s\" --kernel \"%s\" "
-                L"--out-dir \"%s\" --iso-root \"%c:\"",
-                codename, kver, apt_out, iso_drive);
-            int prefetch_result = spawn_iso_patch_prefetch(args_buf);
-            DetachVirtualDisk(iso_handle, DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
-            CloseHandle(iso_handle);
-            if (prefetch_result != 0) {
-                args->result = E_FAIL;
+        asb_log(L"Prefetch 2/3: inspecting the Ubuntu ISO and preparing build packages...");
+        swprintf_s(args_buf, ARRAYSIZE(args_buf),
+            L"--prefetch-build-deps --iso \"%s\" --out-dir \"%s\\local-apt-extras\"",
+            args->config.image_path, extras);
+        hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                                  args->error_msg, ARRAYSIZE(args->error_msg));
+        if (FAILED(hr)) {
+            args->result = hr;
+            if (!args->error_msg[0])
                 wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
-                          L"Failed to download the Linux guest build packages.");
-                SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
-                goto done;
-            }
-        } else {
-            args->result = E_FAIL;
-            wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg),
-                      L"Failed to identify the Ubuntu release and kernel for guest dependencies.");
+                          L"Failed to inspect the Ubuntu ISO or prepare guest build packages.");
             SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
             goto done;
         }
@@ -2738,7 +2307,7 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         swprintf_s(wsl_out, MAX_PATH, L"%s\\wsl-deps", extras);
         swprintf_s(args_buf, 2048,
             L"--prefetch-wsl-deps --out-dir \"%s\"", wsl_out);
-        if (spawn_iso_patch_prefetch(args_buf) != 0)
+        if (FAILED(run_iso_patch_ubuntu(args_buf, args->vm_unique_id, NULL, 0)))
             asb_log(L"WARN: prefetch-wsl-deps failed");
     }
 
@@ -2764,25 +2333,34 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     }
     SecureZeroMemory(args->config.admin_pass, sizeof(args->config.admin_pass));
 
-    int n_staged = generate_vhdx_manifest_ubuntu(manifest, staging, res_dir,
-                                                  args->config.ssh_enabled,
-                                                  args->config.admin_user,
-                                                  admin_pw_hash,
-                                                  args->host_locale, args->host_xkb,
-                                                  args->host_variant, args->host_input_method,
-                                                  args->host_tz,
-                                                  args->config.name);
+    char user_utf8[128], hostname[256];
+    AsbLinuxProvisioning settings = { .user = user_utf8, .password_hash = admin_pw_hash,
+        .hostname = hostname, .timezone = args->host_tz, .locale = args->host_locale,
+        .keyboard = args->host_xkb[0] ? args->host_xkb : NULL,
+        .keyboard_variant = args->host_variant[0] ? args->host_variant : NULL,
+        .input_method = args->host_input_method[0] ? args->host_input_method : NULL,
+        .ssh_enabled = args->config.ssh_enabled };
+    stage_linux_agent_and_extras(staging, res_dir, args->config.ssh_enabled);
+    int staged = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.admin_user, -1,
+                                     user_utf8, sizeof(user_utf8), NULL, NULL) &&
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, args->config.name, -1,
+                            hostname, sizeof(hostname), NULL, NULL) &&
+        asb_linux_write_manifest(staging, manifest, &settings) == 0;
     SecureZeroMemory(admin_pw_hash, sizeof(admin_pw_hash));
-    if (n_staged < 0) {
+    if (!staged) {
         args->result = E_FAIL;
-        swprintf_s(args->error_msg, 512, L"Failed to generate Linux staging manifest");
+        wcscpy_s(args->error_msg, ARRAYSIZE(args->error_msg), L"Failed to generate Linux staging manifest");
         goto done;
     }
 
-    hr = run_iso_patch_ubuntu(args->config.image_path, args->config.vhdx_path,
-                              args->config.hdd_gb,
-                              n_staged > 0 ? manifest : NULL,
-                              args->vm_unique_id, args->error_msg, 512);
+    if (swprintf_s(args_buf, ARRAYSIZE(args_buf),
+               L"--ubuntu-to-vhdx \"%s\" --output \"%s\" --size-gb %lu --stage \"%s\" --extras \"%s\"",
+               args->config.image_path, args->config.vhdx_path, args->config.hdd_gb, manifest, extras) < 0) {
+        args->result = HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+        goto done;
+    }
+    hr = run_iso_patch_ubuntu(args_buf, args->vm_unique_id,
+                              args->error_msg, ARRAYSIZE(args->error_msg));
     if (FAILED(hr)) {
         args->result = hr;
         if (args->error_msg[0] == L'\0')
@@ -2792,48 +2370,14 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
     }
     args->vhdx_created = TRUE;
 
-    /* The Ubuntu ISO has its own bootable EFI files; if we leave image_path
-       set, hcs_vm.c attaches it at SCSI slot 1 alongside the installed
-       VHDX, and Hyper-V's UEFI firmware sometimes picks the ISO's
-       /EFI/BOOT/BOOTX64.EFI instead of ours. Detach the ISO from the
-       runtime VM — the installed VHDX is fully self-bootable. */
     args->config.image_path[0] = L'\0';
 
-    /* ---- 2. NAT IP allocation. The chosen static /24 address is baked
-       into the HCN endpoint policy below and pushed to the guest at
-       runtime by the agent (set_ip -> static netplan); the guest never
-       DHCPs in NAT mode. ---- */
-    VmInstance *network_vm = asb_find_vm_by_id(args->vm_unique_id);
-    if (args->config.network_mode == NET_NAT && network_vm) {
-        if (allocate_nat_ip(network_vm)) {
-            asb_log(L"Allocated NAT IP %S for new VM.", network_vm->nat_ip);
-            save_vm_list();
-        }
-    }
-
-    /* ---- 5. Network + endpoint (same as vhdx_create_thread:1114). ---- */
-    if (args->config.network_mode != NET_NONE) {
-        char *nat_ip = network_vm ? network_vm->nat_ip : NULL;
-        switch (args->config.network_mode) {
-        case NET_NAT:      hr = hcn_create_nat_network(&args->network_id); break;
-        case NET_INTERNAL: hr = hcn_create_internal_network(&args->network_id); break;
-        case NET_EXTERNAL: hr = hcn_create_external_network(&args->network_id, args->net_adapter); break;
-        default:           hr = E_INVALIDARG; break;
-        }
-        if (SUCCEEDED(hr)) {
-            BOOL is_nat = (args->config.network_mode == NET_NAT);
-            size_t ip_size = network_vm ? sizeof(network_vm->nat_ip) : 0;
-            hr = try_endpoint_with_retry(&args->network_id, &args->endpoint_id,
-                                          args->endpoint_guid, 64,
-                                          nat_ip, ip_size, is_nat,
-                                          args->config.mac_address);
-            if (SUCCEEDED(hr)) {
-                args->has_network = TRUE;
-                if (is_nat) save_vm_list();
-            }
-        }
-        if (FAILED(hr))
-            args->config.network_mode = NET_NONE;
+    hr = connect_vm_network(asb_find_vm_by_id(args->vm_unique_id), &args->config,
+                            &args->network_id, &args->endpoint_id, args->endpoint_guid, TRUE);
+    if (FAILED(hr)) {
+        args->result = hr;
+        swprintf_s(args->error_msg, 512, L"Could not connect VM networking (0x%08X)", hr);
+        goto done;
     }
 
     /* ---- 6. HCS create + start (same as vhdx_create_thread:1145). ---- */
@@ -2847,9 +2391,8 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
         if (FAILED(hr)) {
             args->result = hr;
             swprintf_s(args->error_msg, 512, L"Failed to create HCS VM (0x%08X)", hr);
-            if (args->has_network) {
+            if (args->endpoint_guid[0]) {
                 hcn_delete_endpoint(&args->endpoint_id);
-                args->has_network = FALSE;
                 args->endpoint_guid[0] = L'\0';
             }
             goto done;
@@ -2860,9 +2403,8 @@ static DWORD WINAPI linux_create_thread(LPVOID param)
             args->result = hr;
             swprintf_s(args->error_msg, 512, L"Failed to start VM (0x%08X)", hr);
             hcs_close_vm(&temp_inst);
-            if (args->has_network) {
+            if (args->endpoint_guid[0]) {
                 hcn_delete_endpoint(&args->endpoint_id);
-                args->has_network = FALSE;
                 args->endpoint_guid[0] = L'\0';
             }
             goto done;
@@ -2896,6 +2438,7 @@ done:
                     inst->handle = heap_inst->handle;
                     inst->runtime_id = heap_inst->runtime_id;
                     inst->running = TRUE;
+                    asb_file_activate(inst->unique_id,&inst->runtime_id);
                     inst->gpu_mode = heap_inst->gpu_mode;
                     wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), heap_inst->gpu_id);
                     update_vm_gpu_name(inst);
@@ -2992,6 +2535,7 @@ ASB_API HRESULT asb_init(void)
 {
     if (g_initialized) return S_OK;
     InitializeCriticalSection(&g_cs);
+    asb_file_init();
     for (int i = 0; i < ASB_MAX_VMS; ++i) g_vm_order[i] = &g_vm_storage[i];
     g_vm_count = 0;
 
@@ -3035,6 +2579,7 @@ ASB_API HRESULT asb_init(void)
 ASB_API void asb_cleanup(void)
 {
     int i;
+    BOOL stopped_running_vm = FALSE;
     if (!g_initialized) return;
 
     asb_headless_shutdown();
@@ -3049,12 +2594,17 @@ ASB_API void asb_cleanup(void)
         vm_ssh_proxy_stop(&VM_AT(i));
         vm_agent_stop(&VM_AT(i));
         idd_probe_stop(&VM_AT(i));
-        if (VM_AT(i).running) hcs_terminate_vm(&VM_AT(i));
+        if (VM_AT(i).running) {
+            hcs_terminate_vm(&VM_AT(i));
+            stopped_running_vm = TRUE;
+        }
         hcs_close_vm(&VM_AT(i));
     }
+    if (stopped_running_vm) save_vm_list();
 
     hcs_cleanup();
     hcn_cleanup();
+    asb_clipboard_temp_shutdown();
     DeleteCriticalSection(&g_cs);
     g_initialized = FALSE;
 }
@@ -3088,6 +2638,7 @@ ASB_API void asb_detach(void)
         VM_AT(i).handle = NULL;  /* abandon handle - OS will close it */
     }
 
+    asb_clipboard_temp_shutdown();
     g_initialized = FALSE;
 }
 
@@ -3247,38 +2798,7 @@ ASB_API const wchar_t *asb_validate_username(const wchar_t *os_type,
             return L"Username contains invalid Unicode.";
         }
     }
-    if (is_linux) {
-        /* Canonical Subiquity 26.04 reserved-usernames. */
-        static const wchar_t *reserved[] = {
-            L"root", L"daemon", L"bin", L"sys", L"sync", L"games", L"man", L"lp",
-            L"mail", L"news", L"uucp", L"proxy", L"www-data", L"backup", L"list",
-            L"irc", L"gnats", L"nobody", L"adm", L"tty", L"disk", L"kmem", L"dialout",
-            L"fax", L"voice", L"cdrom", L"floppy", L"tape", L"sudo", L"audio", L"dip",
-            L"operator", L"src", L"shadow", L"utmp", L"video", L"sasl", L"plugdev",
-            L"staff", L"users", L"nogroup", L"netplan", L"ftn", L"mysql", L"tac-plus",
-            L"alias", L"qmail", L"qmaild", L"qmails", L"qmailr", L"qmailq", L"qmaill",
-            L"qmailp", L"asterisk", L"vpopmail", L"vchkpw", L"slurm", L"hacluster",
-            L"haclient", L"grsec-tpe", L"grsec-sock-all", L"grsec-sock-clt",
-            L"grsec-sock-srv", L"grsec-proc", L"ceph", L"opensrf", L"libvirt-qemu",
-            L"admin", L"Debian-exim", L"bind", L"crontab", L"cupsys", L"dcc", L"dhcp",
-            L"dictd", L"dnsmasq", L"dovecot", L"fetchmail", L"firebird", L"ftp", L"fuse",
-            L"gdm", L"haldaemon", L"hplilp", L"identd", L"input", L"jwhois", L"klog",
-            L"kvm", L"lpadmin", L"maas", L"messagebus", L"mythtv", L"netdev", L"powerdev",
-            L"radvd", L"render", L"saned", L"sbuild", L"scanner", L"sgx", L"slocate",
-            L"ssh", L"sshd", L"ssl-cert", L"sslwrap", L"statd", L"syslog", L"telnetd", L"tftpd"
-        };
-        if (length > 32) return L"Username cannot exceed 32 characters (Linux limit).";
-        for (i = 0; i < length; i++) {
-            wchar_t ch = username[i];
-            if (!((ch >= L'a' && ch <= L'z') || ch == L'_' ||
-                  (i && ((ch >= L'0' && ch <= L'9') || ch == L'-'))))
-                return L"Linux username: lowercase letters, digits, _ and - only; start with a letter or _.";
-        }
-        for (i = 0; i < ARRAYSIZE(reserved); i++)
-            if (wcslen(reserved[i]) == length && wcsncmp(username, reserved[i], length) == 0)
-                return L"Username is a reserved name.";
-        return NULL;
-    }
+    if (is_linux) return asb_linux_validate_username(username, length);
     if (length > 20) return L"Username cannot exceed 20 characters.";
     for (i = 0; i < length; i++) {
         wchar_t ch = username[i];
@@ -3337,6 +2857,14 @@ ASB_API const wchar_t *asb_validate_password(const wchar_t *os_type,
     return NULL;
 }
 
+static HRESULT validate_network_selection(const wchar_t *adapter)
+{
+    if (!adapter) return S_OK;
+    if (wcslen(adapter) >= ARRAYSIZE(VM_AT(0).net_adapter) || wcspbrk(adapter, L"\r\n"))
+        return E_INVALIDARG;
+    return S_OK;
+}
+
 ASB_API HRESULT asb_vm_create(const AsbVmConfig *config)
 {
     return asb_vm_create_with_id(config, NULL);
@@ -3364,6 +2892,11 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     }
 
     AsbVmConfig selected=*config;
+    const AsbApiGuestOs *guest=asb_api_guest_os(selected.os_type);
+    if (!guest) return E_INVALIDARG;
+    if (!wcscmp(guest->backend,L"macOS")) return E_NOTIMPL;
+    selected.os_type=guest->backend;
+    config=&selected;
     if (!selected.template_id && selected.template_name && selected.template_name[0]) {
         selected.template_id=asb_template_id_by_name(selected.template_name);
         if (!selected.template_id) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
@@ -3374,7 +2907,13 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
         int index=asb_template_index_by_id(selected.template_id);
         if (index<0) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         selected.template_name=g_templates[index].name;
-        config=&selected;
+    }
+
+    hr = validate_network_selection(config->net_adapter);
+    if (FAILED(hr)) {
+        asb_log(L"Could not select the network adapter or switch (0x%08X).", hr);
+        asb_alert(L"Could not select the network adapter or switch.");
+        return hr;
     }
 
     effective_os = config->os_type;
@@ -3435,9 +2974,24 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     cfg.is_template = is_template_create;
 
     /* Defaults */
-    if (cfg.hdd_gb == 0) cfg.hdd_gb = from_template?asb_template_hdd_gb(template_idx):ASB_API_DEFAULT_HDD_GB;
+    DWORD minimum_hdd=_wcsicmp(cfg.os_type,L"Linux")==0?ASB_API_MIN_LINUX_HDD_GB:ASB_API_MIN_HDD_GB;
+    if (cfg.hdd_gb == 0) cfg.hdd_gb = from_template?asb_template_hdd_gb(template_idx):minimum_hdd;
     if (!cfg.hdd_gb) return E_FAIL;
-    if (cfg.ram_mb == 0) cfg.ram_mb = ASB_API_DEFAULT_RAM_MB;
+    if (!config->hdd_gb && cfg.hdd_gb<minimum_hdd) cfg.hdd_gb=minimum_hdd;
+    if (cfg.ram_mb == 0) {
+        MEMORYSTATUSEX memory={0};memory.dwLength=sizeof(memory);
+        if (!GlobalMemoryStatusEx(&memory)) return HRESULT_FROM_WIN32(GetLastError());
+        cfg.ram_mb=asb_api_default_ram_mb(memory.ullTotalPhys/(1024ULL*1024ULL));
+    }
+    const char *resource_error=asb_api_validate_ram_mb((int)cfg.ram_mb);
+    if (!resource_error) resource_error=asb_api_validate_hdd_gb((int)cfg.hdd_gb,_wcsicmp(cfg.os_type,L"Linux")==0);
+    if (resource_error) {
+        wchar_t message[128];
+        swprintf_s(message,ARRAYSIZE(message),L"%S",resource_error);
+        asb_log(L"Error: %S",resource_error);
+        asb_alert(message);
+        return E_INVALIDARG;
+    }
     if (cfg.cpu_cores == 0) cfg.cpu_cores = ASB_API_DEFAULT_CPU_CORES;
 
     /* Linux defaults: respect the UI's gpu_mode (GPU-PV works via
@@ -3571,21 +3125,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
     }
     swprintf_s(cfg.vhdx_path, MAX_PATH, L"%s\\disk.vhdx", vhdx_dir);
 
-    /* GPU driver shares */
-    if (cfg.gpu_mode == GPU_DEFAULT && !is_template_create) {
-        gpu_get_driver_shares(&g_gpu_list, &cfg.gpu_shares);
-        /* Linux guests additionally consume %SystemRoot%\System32\lxss\lib
-         * (NVIDIA's WSL-staged Linux userspace .so files), mounted at
-         * /usr/lib/wsl/lib by the agent on first connect. */
-        if (_wcsicmp(cfg.os_type, L"Linux") == 0)
-            gpu_append_lxsslib_share(&cfg.gpu_shares);
-        else if (_wcsicmp(cfg.os_type, L"Windows") == 0) {
-            gpu_append_amd_gl_vk_driver_shares(&g_gpu_list, &cfg.gpu_shares);
-            gpu_append_nvidia_drs_share(&g_gpu_list, &cfg.gpu_shares);
-            gpu_append_nvidia_graphics_shim_share(&g_gpu_list, &cfg.gpu_shares);
-            prepare_gl_layers_share(&cfg.gpu_shares);
-        }
-    }
+    prepare_gpu_driver_shares(&cfg, FALSE);
 
     /* ---- VHDX-first path (Windows, from ISO) ---- */
     {
@@ -3624,7 +3164,7 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             g_vm_count++;
 
             if (!is_template_create)
-                vm_save_state_json(cfg.vhdx_path, FALSE);
+                vm_save_state_json(inst);
 
             save_vm_list();
 
@@ -3638,7 +3178,6 @@ ASB_API HRESULT asb_vm_create_with_id(const AsbVmConfig *config, AsbVmId *create
             SecureZeroMemory(cfg.admin_pass, sizeof(cfg.admin_pass));
             args->vm_unique_id = inst->unique_id;
             wcscpy_s(args->vhdx_dir, MAX_PATH, vhdx_dir);
-            wcscpy_s(args->net_adapter, 256, inst->net_adapter);
 
             get_host_keyboard_settings(args->input_locale, ARRAYSIZE(args->input_locale), NULL, NULL);
 
@@ -3738,7 +3277,7 @@ build_failed:
               snapshot_init(&SNAP_AT(g_vm_count), sd); }
             g_vm_count++;
 
-            vm_save_state_json(cfg.vhdx_path, FALSE);
+            vm_save_state_json(inst);
             save_vm_list();
 
             args = (LinuxCreateArgs *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LinuxCreateArgs));
@@ -3750,7 +3289,6 @@ build_failed:
             memcpy(&args->config, &cfg, sizeof(VmConfig));
             args->vm_unique_id = inst->unique_id;
             wcscpy_s(args->vhdx_dir, MAX_PATH, vhdx_dir);
-            wcscpy_s(args->net_adapter, 256, inst->net_adapter);
 
             detect_host_locale_settings(args->host_locale, sizeof(args->host_locale),
                                         args->host_xkb, sizeof(args->host_xkb),
@@ -3817,44 +3355,19 @@ build_failed:
 
     inst->network_cleaned = FALSE;
 
-    /* Allocate NAT IP before endpoint creation */
-    if (cfg.network_mode == NET_NAT) {
-        if (allocate_nat_ip(inst)) {
-            asb_log(L"Allocated NAT IP %S for \"%s\".", inst->nat_ip, inst->name);
-            save_vm_list();
-        }
-    } else {
-        inst->nat_ip[0] = '\0';
-    }
-
-    /* Networking */
-    if (cfg.network_mode != NET_NONE) {
-        switch (cfg.network_mode) {
-        case NET_NAT:      hr = hcn_create_nat_network(&inst->network_id); break;
-        case NET_INTERNAL: hr = hcn_create_internal_network(&inst->network_id); break;
-        case NET_EXTERNAL: hr = hcn_create_external_network(&inst->network_id, inst->net_adapter); break;
-        default:           hr = E_INVALIDARG; break;
-        }
-        if (FAILED(hr)) {
-            asb_log(L"Warning: Network failed (0x%08X). Continuing without.", hr);
-            cfg.network_mode = NET_NONE;
-        } else {
-            hr = try_endpoint_with_retry(&inst->network_id, &inst->endpoint_id,
-                                          endpoint_guid_str, 64,
-                                          inst->nat_ip, sizeof(inst->nat_ip),
-                                          cfg.network_mode == NET_NAT,
-                                          inst->mac_address);
-            if (SUCCEEDED(hr) && cfg.network_mode == NET_NAT) save_vm_list();
-            if (FAILED(hr)) {
-                asb_log(L"Warning: Endpoint failed (0x%08X).", hr);
-                /* Leave the shared network alone - other VMs may be using it. */
-                cfg.network_mode = NET_NONE;
-            }
-        }
+    if (cfg.network_mode != NET_NAT) inst->nat_ip[0] = '\0';
+    hr = connect_vm_network(inst, &cfg, &inst->network_id, &inst->endpoint_id,
+                            endpoint_guid_str, TRUE);
+    if (FAILED(hr)) {
+        asb_log(L"Could not connect VM networking (0x%08X).", hr);
+        asb_alert(L"Could not connect VM networking.");
+        remove_dir_recursive(vhdx_dir);
+        return hr;
     }
 
     /* Create HCS VM */
     asb_log(L"Creating %sVM \"%s\"...", is_template_create ? L"template " : L"", cfg.name);
+    if (_wcsicmp(cfg.os_type, L"Windows") == 0) prepare_gpu_driver_shares(&cfg, TRUE);
     hr = (endpoint_guid_str[0] != L'\0')
         ? hcs_create_vm_with_endpoint(&cfg, endpoint_guid_str, inst)
         : hcs_create_vm(&cfg, inst);
@@ -3884,7 +3397,7 @@ build_failed:
     g_vm_count++;
 
     if (!is_template_create)
-        vm_save_state_json(cfg.vhdx_path, FALSE);
+        vm_save_state_json(inst);
 
     /* Auto-start */
     asb_log(L"Starting VM \"%s\"...", cfg.name);
@@ -3953,6 +3466,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
             notify_state(vm, FALSE, g_state_ud);
             return hr;
         }
+        gpu_forget_delivery(inst->vhdx_path);
         if (snap_idx == -2) asb_log(L"Switching to base branch...");
         else asb_log(L"Switching to \"%s\" branch...", tree->nodes[snap_idx].name);
         save_vm_list();
@@ -3971,6 +3485,7 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         }
     }
 
+    refresh_disk_size(inst->vhdx_path, &inst->hdd_gb);
     if (!inst->handle) {
         /* Need to re-create HCS system - do it in a background thread */
         StartVmArgs *args = (StartVmArgs *)calloc(1, sizeof(StartVmArgs));
@@ -3991,7 +3506,6 @@ ASB_API HRESULT asb_vm_start(AsbVm vm, int snap_idx, int branch_idx,
         wcscpy_s(args->config.admin_user, 128, inst->admin_user);
         args->config.ssh_enabled = inst->ssh_enabled;
         wcscpy_s(args->config.resources_iso_path, MAX_PATH, inst->resources_iso_path);
-        args->network_mode = inst->network_mode;
         inst->network_cleaned = FALSE;
         asb_log(L"Starting VM \"%s\" (background)...", inst->name);
         if (inst->start_thread) CloseHandle(inst->start_thread);
@@ -4054,6 +3568,7 @@ ASB_API HRESULT asb_vm_shutdown(AsbVm vm)
     }
 
     inst->shutdown_requested = TRUE;
+    asb_file_forget(inst->unique_id);
     inst->shutdown_time = GetTickCount64();
     asb_log(L"Shutdown signal sent to \"%s\".", inst->name);
 
@@ -4076,6 +3591,7 @@ ASB_API HRESULT asb_vm_stop(AsbVm vm)
 
     inst->running = FALSE;
     inst->shutdown_requested = FALSE;
+    asb_file_forget(inst->unique_id);
     asb_headless_forget(inst->unique_id);
     inst->hyperv_video_off = FALSE;
     inst->ssh_key_deployed = FALSE;   /* disk may change while stopped (revert) -- re-deploy next boot */
@@ -4139,6 +3655,7 @@ static HRESULT delete_instance(AsbVm vm,BOOL template_resource)
         }
     } else if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
 
+    asb_file_forget(inst->unique_id);
     asb_headless_forget(inst->unique_id);
     hcs_stop_monitor(inst);
     vm_ssh_proxy_stop(inst);
@@ -4252,6 +3769,48 @@ ASB_API BOOL asb_vm_idd_ready(AsbVm vm)
     return inst->agent_online && inst->idd_ready;
 }
 
+ASB_API int asb_vm_display_monitor_state(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !inst->agent_online || _wcsicmp(inst->os_type, L"Windows")) return -1;
+    LONG state = InterlockedCompareExchange(&inst->display_monitor_state, 0, 0);
+    return state ? state == 1 : -1;
+}
+
+ASB_API HRESULT asb_vm_set_display_monitor_enabled(AsbVm vm, BOOL enabled)
+{
+    if (asb_vm_display_monitor_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    return vm_agent_send(vm_inst(vm), enabled ? "display_monitor:1" : "display_monitor:0",
+                         NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+}
+
+ASB_API int asb_vm_display_hdr_state(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    if (!inst || !inst->agent_online || !inst->idd_ready || inst->gpu_mode != GPU_DEFAULT) return -1;
+    return InterlockedCompareExchange(&inst->display_hdr_state, 0, 0) - 1;
+}
+
+ASB_API HRESULT asb_vm_set_display_hdr_enabled(AsbVm vm, BOOL enabled)
+{
+    if (asb_vm_display_hdr_state(vm) < 0) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    return vm_agent_send(vm_inst(vm), enabled ? DISPLAY_HDR_ENABLE : DISPLAY_HDR_DISABLE,
+                         NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+}
+
+ASB_API BOOL asb_vm_sas_supported(AsbVm vm)
+{
+    VmInstance *inst = vm_inst(vm);
+    return inst && inst->agent_online && !_wcsicmp(inst->os_type, L"Windows") &&
+        InterlockedCompareExchange(&inst->sas_supported, 0, 0) != 0;
+}
+
+ASB_API HRESULT asb_vm_send_sas(AsbVm vm)
+{
+    if (!asb_vm_sas_supported(vm)) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    return vm_agent_send(vm_inst(vm), "sas", NULL, 0, 0) ? S_OK : HRESULT_FROM_WIN32(ERROR_BUSY);
+}
+
 ASB_API void asb_vm_set_display_suppressed(AsbVm vm, BOOL suppressed)
 {
     VmInstance *inst = vm_inst(vm);
@@ -4310,11 +3869,16 @@ ASB_API DWORD asb_vm_ssh_port(AsbVm vm)
 
 /* ---- VM Config Editing ---- */
 
+static BOOL vm_config_editable(const VmInstance *vm)
+{
+    return vm->install_complete && !vm->running && !vm->starting && !vm->building_vhdx;
+}
+
 ASB_API HRESULT asb_vm_set_name(AsbVm vm, const wchar_t *name)
 {
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
-    if (VM_AT(idx).running || VM_AT(idx).starting || VM_AT(idx).building_vhdx) return E_ACCESSDENIED;
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     return name && !wcscmp(VM_AT(idx).name,name)?S_FALSE:E_INVALIDARG;
 }
 
@@ -4322,10 +3886,14 @@ ASB_API HRESULT asb_vm_set_ram(AsbVm vm, DWORD ram_mb)
 {
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
-    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
-    if (ram_mb < 512 || ram_mb%2) return E_INVALIDARG;
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
+    if (asb_api_validate_ram_mb((int)ram_mb)) return E_INVALIDARG;
+    DWORD previous = VM_AT(idx).ram_mb;
     VM_AT(idx).ram_mb = ram_mb;
-    save_vm_list();
+    if (!save_vm_list()) {
+        VM_AT(idx).ram_mb = previous;
+        return E_FAIL;
+    }
     notify_state(vm, VM_AT(idx).running, g_state_ud);
     return S_OK;
 }
@@ -4334,11 +3902,37 @@ ASB_API HRESULT asb_vm_set_cpu(AsbVm vm, DWORD cores)
 {
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
-    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     if (cores < 1) return E_INVALIDARG;
+    DWORD previous = VM_AT(idx).cpu_cores;
     VM_AT(idx).cpu_cores = cores;
-    save_vm_list();
+    if (!save_vm_list()) {
+        VM_AT(idx).cpu_cores = previous;
+        return E_FAIL;
+    }
     notify_state(vm, VM_AT(idx).running, g_state_ud);
+    return S_OK;
+}
+
+ASB_API HRESULT asb_vm_set_disk_size(AsbVm vm, DWORD hdd_gb)
+{
+    int idx = vm_index_of(vm);
+    if (idx < 0) return E_INVALIDARG;
+    VmInstance *inst = &VM_AT(idx);
+    if (!vm_config_editable(inst)) return E_ACCESSDENIED;
+    refresh_disk_size(inst->vhdx_path, &inst->hdd_gb);
+    if (!hdd_gb || hdd_gb > INT_MAX || hdd_gb < inst->hdd_gb) return E_INVALIDARG;
+    if (hdd_gb == inst->hdd_gb) return S_FALSE;
+    if (SNAP_AT(idx).count || SNAP_AT(idx).base_branch_count)
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (!inst->disk_resize_supported)
+        return HRESULT_FROM_WIN32(ERROR_NOT_CAPABLE);
+
+    HRESULT hr = vhdx_grow(inst->vhdx_path, hdd_gb);
+    if (FAILED(hr)) return hr;
+    inst->hdd_gb = hdd_gb;
+    asb_events_changed();
+    notify_state(vm, FALSE, g_state_ud);
     return S_OK;
 }
 
@@ -4351,52 +3945,55 @@ ASB_API HRESULT asb_vm_set_gpu_selection(AsbVm vm, int gpu_mode, const wchar_t *
 {
     int idx = vm_index_of(vm);
     if (idx < 0) return E_INVALIDARG;
-    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
+    if (!vm_config_editable(&VM_AT(idx))) return E_ACCESSDENIED;
     if (asb_validate_gpu_selection(gpu_mode, gpu_id)) return E_INVALIDARG;
-    VM_AT(idx).gpu_mode = gpu_mode;
-    wcscpy_s(VM_AT(idx).gpu_id, ARRAYSIZE(VM_AT(idx).gpu_id),
+    VmInstance *inst = &VM_AT(idx);
+    int previous_mode = inst->gpu_mode;
+    wchar_t previous_id[ARRAYSIZE(inst->gpu_id)];
+    wcscpy_s(previous_id, ARRAYSIZE(previous_id), inst->gpu_id);
+    inst->gpu_mode = gpu_mode;
+    wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id),
         gpu_id && gpu_id[0] ? find_gpu(gpu_id)->interface_path : L"");
-    update_vm_gpu_name(&VM_AT(idx));
-    save_vm_list();
-    notify_state(vm, VM_AT(idx).running, g_state_ud);
+    update_vm_gpu_name(inst);
+    if (!save_vm_list()) {
+        inst->gpu_mode = previous_mode;
+        wcscpy_s(inst->gpu_id, ARRAYSIZE(inst->gpu_id), previous_id);
+        update_vm_gpu_name(inst);
+        return E_FAIL;
+    }
+    notify_state(vm, inst->running, g_state_ud);
     return S_OK;
 }
 
 ASB_API HRESULT asb_vm_set_network(AsbVm vm, int mode)
 {
-    int idx = vm_index_of(vm);
-    if (idx < 0) return E_INVALIDARG;
-    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).starting) return E_ACCESSDENIED;
-    if (mode < 0 || mode > 3) return E_INVALIDARG;
-    VM_AT(idx).network_mode = mode;
-    save_vm_list();
-    notify_state(vm, VM_AT(idx).running, g_state_ud);
-    return S_OK;
+    return asb_vm_set_network_selection(vm, mode, NULL);
 }
 
-ASB_API HRESULT asb_vm_set_disk(AsbVm vm, DWORD hdd_gb)
+ASB_API HRESULT asb_vm_set_network_selection(AsbVm vm, int mode, const wchar_t *adapter)
 {
-    HRESULT hr;
     int idx = vm_index_of(vm);
-    if (idx < 0 || hdd_gb == 0) return E_INVALIDARG;
-    /* Template disks are parents of instance disks; resizing would break them. */
-    if (VM_AT(idx).running || VM_AT(idx).building_vhdx || VM_AT(idx).is_template) return E_ACCESSDENIED;
-    /* Only resize a leaf: fork a branch if the selected disk is a frozen base/snapshot. */
-    hr = snapshot_ensure_writable(&SNAP_AT(idx), &VM_AT(idx));
-    if (FAILED(hr)) { asb_log(L"Error: Failed to create working branch (0x%08X)", hr); return hr; }
-    /* A cached HCS system still points at the old disk path; drop it like asb_vm_start does. */
-    if (hr == S_OK && VM_AT(idx).handle) hcs_close_vm(&VM_AT(idx));
-    /* shortcut: synchronous resize; fixed-size VHDX would block the UI while zero-filling — move to a worker if fixed disks appear */
-    hr = vhdx_grow(VM_AT(idx).vhdx_path, (ULONGLONG)hdd_gb);
-    if (FAILED(hr)) {
-        asb_log(L"Error: Failed to grow disk of \"%s\" to %lu GB (0x%08X).", VM_AT(idx).name, hdd_gb, hr);
-    } else {
-        VM_AT(idx).hdd_gb = hdd_gb;
-        asb_log(L"Disk of \"%s\" grown to %lu GB. Extend the partition inside the guest to use it.", VM_AT(idx).name, hdd_gb);
+    if (idx < 0) return E_INVALIDARG;
+    VmInstance *inst = &VM_AT(idx);
+    if (!vm_config_editable(inst)) return E_ACCESSDENIED;
+    if (mode < NET_NONE || mode > NET_INTERNAL || (adapter && mode != NET_EXTERNAL)) return E_INVALIDARG;
+    int previous_mode = inst->network_mode;
+    wchar_t previous_adapter[ARRAYSIZE(inst->net_adapter)];
+    if (adapter) {
+        wcscpy_s(previous_adapter, ARRAYSIZE(previous_adapter), inst->net_adapter);
+        HRESULT hr = validate_network_selection(adapter);
+        if (FAILED(hr)) return hr;
+        wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter),
+                 wcscmp(adapter, L"(Auto)") ? adapter : L"");
     }
-    save_vm_list();   /* also persists a vhdx_path changed by ensure_writable */
-    notify_state(vm, VM_AT(idx).running, g_state_ud);
-    return hr;
+    inst->network_mode = mode;
+    if (!save_vm_list()) {
+        inst->network_mode = previous_mode;
+        if (adapter) wcscpy_s(inst->net_adapter, ARRAYSIZE(inst->net_adapter), previous_adapter);
+        return E_FAIL;
+    }
+    notify_state(vm, inst->running, g_state_ud);
+    return S_OK;
 }
 
 /* ---- Snapshots ---- */
@@ -4422,8 +4019,14 @@ ASB_API HRESULT asb_snap_take(AsbVm vm, const wchar_t *name)
         if (hr == E_NOT_VALID_STATE)
             asb_alert(L"Cannot take a snapshot: the VM's current disk is not part of its snapshot tree.");
     }
-    else
+    else {
+        /* Fork: the previous disk may now be frozen; a cached HCS system (failed start) would still boot it. */
+        if (VM_AT(idx).handle) {
+            hcs_close_vm(&VM_AT(idx));
+            asb_vm_cleanup_network(&VM_AT(idx));
+        }
         asb_log(L"Snapshot \"%s\" created.", snap_name);
+    }
 
     save_vm_list();
     notify_state(vm, FALSE, g_state_ud);
@@ -4781,6 +4384,7 @@ ASB_API void asb_reconnect_running(void)
     for (i = 0; i < g_vm_count; i++) {
         if (VM_AT(i).running) continue;  /* already tracked */
         if (hcs_try_open_vm(&VM_AT(i))) {
+            asb_file_activate(VM_AT(i).unique_id,&VM_AT(i).runtime_id);
             /* Full reconnect: we have a handle, so register callback + monitor */
             hcs_register_vm_callback(&VM_AT(i));
             hcs_start_monitor(&VM_AT(i));
@@ -4823,6 +4427,11 @@ ASB_API void asb_set_suppress_tray_warn(BOOL suppress)
 ASB_API BOOL asb_get_suppress_tray_warn(void)
 {
     return g_suppress_tray_warn;
+}
+
+ASB_API int asb_get_api_port(void)
+{
+    return g_api_port;
 }
 
 /* ---- Internal access (for UI layer) ---- */

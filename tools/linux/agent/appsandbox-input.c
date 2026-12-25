@@ -12,6 +12,7 @@
  * Wire protocol: src/core/protocol.h.
  */
 
+#include "asb_transport.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,14 +34,15 @@
 #include <linux/vm_sockets.h>
 #include <systemd/sd-login.h>
 #include "protocol.h"
+#include "asb_gamepad_worker.h"
 
-#define VSOCK_PORT          3
 
 /* Absolute pointer range. We don't know the guest screen size before
  * accept, and it can change mid-session. We pick a coordinate space
  * large enough for any plausible resolution and trust libinput to map
  * it to the active screen. 32767 is the de-facto absolute-tablet range. */
 #define ABS_RANGE   32767
+#define UNICODE_SETTLE_MS 40
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_frame_w = 1920;
@@ -406,99 +408,97 @@ static void do_physical_key(int ui_fd, uint32_t vk, uint32_t scan,
     }
 }
 
-/* ---- vsock listener ---- */
-
-static int vsock_listen(unsigned port)
+static int recv_exact(AsbConn *client, void *buf, int len)
 {
-    int s = socket(AF_VSOCK, SOCK_STREAM, 0);
-    if (s < 0) { in_log("socket: %s", strerror(errno)); return -1; }
-    struct sockaddr_vm sa = {0};
-    sa.svm_family = AF_VSOCK;
-    sa.svm_cid    = VMADDR_CID_ANY;
-    sa.svm_port   = port;
-    if (bind(s, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        in_log("bind :%u: %s", port, strerror(errno));
-        close(s); return -1;
-    }
-    if (listen(s, 1) < 0) {
-        in_log("listen: %s", strerror(errno));
-        close(s); return -1;
-    }
-    return s;
-}
-
-static int recv_exact(int fd, void *buf, size_t len)
-{
-    uint8_t *p = (uint8_t *)buf;
-    size_t left = len;
-    while (left > 0 && !g_stop) {
-        struct pollfd pending = {.fd = fd, .events = POLLIN};
-        int ready = poll(&pending, 1, 1000);
-        if (ready < 0 && errno != EINTR) return -1;
-        if (ready <= 0) continue;
-        ssize_t n = recv(fd, p, left, MSG_DONTWAIT);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        p += n; left -= (size_t)n;
-    }
-    return left ? -1 : 0;
-}
-
-static int send_exact(int fd, const void *buf, size_t len)
-{
-    const uint8_t *p = buf;
-    while (len && !g_stop) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR) continue;
+    uint8_t *p = buf;
+    while (len > 0 && !g_stop) {
+        int ready = asb_poll(client, 1000);
+        if (ready < 0) return -1;
+        if (!ready) continue;
+        int n = asb_recv(client, p, len);
         if (n <= 0) return -1;
         p += n;
-        len -= (size_t)n;
+        len -= n;
     }
     return len ? -1 : 0;
 }
 
-static int get_pointer_position(uint32_t *x, uint32_t *y)
+static int shell_connect(uid_t uid, const char *name)
 {
-    uid_t uid;
-    if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
     snprintf(addr.sun_path, sizeof(addr.sun_path),
-             "/run/user/%u/appsandbox-pointer.sock", (unsigned)uid);
+             "/run/user/%u/appsandbox-%s.sock", (unsigned)uid, name);
     struct stat st;
-    if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != uid) return 0;
+    if (lstat(addr.sun_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != uid) return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return -1;
     struct ucred peer;
     socklen_t peer_len = sizeof(peer);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
         getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != uid) {
         close(fd);
-        return 0;
+        return -1;
     }
+    return fd;
+}
 
-    uint32_t position[4];
+static int shell_read(int fd, void *reply, size_t size, int timeout)
+{
     size_t received = 0;
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    while (received < sizeof(position)) {
+    while (received < size) {
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long remaining = 100 - (now.tv_sec - start.tv_sec) * 1000 -
+        long remaining = timeout - (now.tv_sec - start.tv_sec) * 1000 -
                          (now.tv_nsec - start.tv_nsec) / 1000000;
         if (remaining <= 0) break;
         struct pollfd pfd = { .fd = fd, .events = POLLIN };
         int ready = poll(&pfd, 1, (int)remaining);
         if (ready < 0 && errno == EINTR) continue;
         if (ready <= 0) break;
-        ssize_t n = recv(fd, (char *)position + received, sizeof(position) - received, 0);
+        ssize_t n = recv(fd, (char *)reply + received, size - received, 0);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) break;
         received += (size_t)n;
     }
+    return received == size;
+}
+
+static int commit_text(int *fd, uid_t *owner, uint32_t scalar)
+{
+    uid_t uid;
+    if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
+    if (*fd >= 0) {
+        struct pollfd pfd = { .fd = *fd, .events = POLLIN };
+        if (uid != *owner || poll(&pfd, 1, 0) != 0) {
+            close(*fd);
+            *fd = -1;
+        }
+    }
+    if (*fd < 0) {
+        *fd = shell_connect(uid, "text");
+        if (*fd < 0) return 0;
+        *owner = uid;
+    }
+    uint32_t value = htole32(scalar);
+    uint8_t result;
+    if (send(*fd, &value, sizeof(value), MSG_NOSIGNAL) == sizeof(value) &&
+        shell_read(*fd, &result, sizeof(result), 500)) return result == 1;
+    close(*fd);
+    *fd = -1;
+    return 0;
+}
+
+static int get_pointer_position(uint32_t *x, uint32_t *y)
+{
+    uid_t uid;
+    if (sd_seat_get_active("seat0", NULL, &uid) < 0) return 0;
+    int fd = shell_connect(uid, "pointer");
+    if (fd < 0) return 0;
+    uint32_t position[4];
+    int ok = shell_read(fd, position, sizeof(position), 100);
     close(fd);
-    if (received != sizeof(position)) return 0;
+    if (!ok) return 0;
     for (unsigned i = 0; i < 4; i++) position[i] = le32toh(position[i]);
     if (!position[2] || !position[3] || position[2] > 16384 || position[3] > 16384 ||
         position[0] >= position[2] || position[1] >= position[3]) return 0;
@@ -509,17 +509,209 @@ static int get_pointer_position(uint32_t *x, uint32_t *y)
     return 1;
 }
 
-static void serve(int client_fd, int ui_fd)
+#define PAD_EFFECTS 16
+
+typedef struct {
+    struct ff_effect effect;
+    uint64_t start;
+    unsigned repeat;
+} PadEffect;
+
+typedef struct {
+    int fd;
+    PadEffect effects[PAD_EFFECTS];
+    unsigned low, high, gain;
+    uint64_t refresh;
+} Gamepad;
+
+static const uint16_t pad_keys[] = {
+    BTN_START, BTN_SELECT, BTN_A, BTN_B, BTN_X, BTN_Y, 0, 0, 0, 0,
+    BTN_TL, BTN_TR, BTN_THUMBL, BTN_THUMBR, BTN_MODE, KEY_RECORD
+};
+
+static const uint16_t pad_axes[] = {
+    ABS_X, ABS_Y, ABS_RX, ABS_RY, ABS_Z, ABS_RZ, ABS_HAT0X, ABS_HAT0Y
+};
+
+static int uinput_open_gamepad(unsigned slot)
 {
-    struct timeval timeout = {.tv_sec = 2};
-    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct uinput_setup setup = {0};
+    snprintf(setup.name, sizeof(setup.name), "App Sandbox Virtual Gamepad");
+    setup.id.bustype = BUS_VIRTUAL;
+    setup.id.vendor = 0xA53B;
+    setup.id.product = 3;
+    setup.id.version = 1;
+    setup.ff_effects_max = PAD_EFFECTS;
+    char path[48];
+    snprintf(path, sizeof(path), "appsandbox/gamepad%u", slot);
+    if (ioctl(fd, UI_SET_PHYS, path) < 0 || ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 ||
+        ioctl(fd, UI_SET_EVBIT, EV_ABS) < 0 || ioctl(fd, UI_SET_EVBIT, EV_FF) < 0 ||
+        ioctl(fd, UI_SET_FFBIT, FF_RUMBLE) < 0 || ioctl(fd, UI_SET_FFBIT, FF_GAIN) < 0)
+        goto fail;
+    for (unsigned i = 0; i < sizeof(pad_keys)/sizeof(*pad_keys); ++i)
+        if (pad_keys[i] && ioctl(fd, UI_SET_KEYBIT, pad_keys[i]) < 0) goto fail;
+    for (unsigned i = 0; i < sizeof(pad_axes)/sizeof(*pad_axes); ++i) {
+        struct uinput_abs_setup axis = { .code = pad_axes[i] };
+        axis.absinfo.minimum = i < 4 ? -32768 : i < 6 ? 0 : -1;
+        axis.absinfo.maximum = i < 4 ? 32767 : i < 6 ? 1023 : 1;
+        if (ioctl(fd, UI_SET_ABSBIT, axis.code) < 0 || ioctl(fd, UI_ABS_SETUP, &axis) < 0) goto fail;
+    }
+    if (ioctl(fd, UI_DEV_SETUP, &setup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0) return fd;
+fail:
+    {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+}
+
+static void close_gamepad(Gamepad *pad, uint32_t *active, unsigned slot)
+{
+    uinput_close(pad->fd);
+    *pad = (Gamepad){ .fd = -1 };
+    *active &= ~(1u << slot);
+}
+
+static int update_gamepad(GamepadWorker *worker, Gamepad *pads, uint32_t *active, const InputPacket *pkt)
+{
+    InputPadState state = {0};
+    uint32_t slot;
+    if (!input_pad_decode(pkt, &slot, &state)) return 0;
+    Gamepad *pad = &pads[slot];
+    uint32_t previous = *active;
+    int error = 0;
+    if (pkt->type == INPUT_PAD_REMOVE) {
+        close_gamepad(pad, active, slot);
+    } else {
+        if (pad->fd < 0) {
+            pad->fd = uinput_open_gamepad(slot);
+            pad->gain = 65535;
+            if (pad->fd < 0) error = errno;
+        }
+        if (!error) {
+            unsigned b = state.buttons;
+            int values[] = { state.lx, state.ly == -32768 ? 32767 : -state.ly,
+                state.rx, state.ry == -32768 ? 32767 : -state.ry,
+                state.left_trigger, state.right_trigger,
+                (int)((b >> 9) & 1) - (int)((b >> 8) & 1),
+                (int)((b >> 7) & 1) - (int)((b >> 6) & 1) };
+            for (unsigned i = 0; i < sizeof(pad_keys)/sizeof(*pad_keys); ++i)
+                if (pad_keys[i]) emit(pad->fd, EV_KEY, pad_keys[i], (b >> i) & 1);
+            for (unsigned i = 0; i < sizeof(pad_axes)/sizeof(*pad_axes); ++i)
+                emit(pad->fd, EV_ABS, pad_axes[i], values[i]);
+            emit_syn(pad->fd);
+            *active |= 1u << slot;
+        }
+    }
+    if (!error && previous == *active) return 0;
+    InputPacket reply = input_pad_status(*active, (uint32_t)error, slot);
+    return input_reply(worker, &reply) ? 0 : -1;
+}
+
+static int gamepad_feedback(GamepadWorker *worker, Gamepad *pad, unsigned slot)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    for (unsigned event = 0; event < 64; ++event) {
+        struct input_event ev;
+        ssize_t n = read(pad->fd, &ev, sizeof(ev));
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+        if (n != sizeof(ev)) return n < 0 ? errno : EIO;
+        if (ev.type == EV_UINPUT && ev.code == UI_FF_UPLOAD) {
+            struct uinput_ff_upload upload = { .request_id = ev.value };
+            if (ioctl(pad->fd, UI_BEGIN_FF_UPLOAD, &upload) < 0) continue;
+            unsigned id = upload.effect.id;
+            if (id >= PAD_EFFECTS || upload.effect.type != FF_RUMBLE) upload.retval = -EINVAL;
+            else pad->effects[id].effect = upload.effect;
+            if (ioctl(pad->fd, UI_END_FF_UPLOAD, &upload) < 0) return errno;
+        } else if (ev.type == EV_UINPUT && ev.code == UI_FF_ERASE) {
+            struct uinput_ff_erase erase = { .request_id = ev.value };
+            if (ioctl(pad->fd, UI_BEGIN_FF_ERASE, &erase) < 0) continue;
+            if (erase.effect_id < PAD_EFFECTS) pad->effects[erase.effect_id] = (PadEffect){0};
+            else erase.retval = -EINVAL;
+            if (ioctl(pad->fd, UI_END_FF_ERASE, &erase) < 0) return errno;
+        } else if (ev.type == EV_FF && ev.code == FF_GAIN) {
+            if ((unsigned)ev.value <= 65535) pad->gain = ev.value;
+        } else if (ev.type == EV_FF && ev.code < PAD_EFFECTS) {
+            PadEffect *effect = &pad->effects[ev.code];
+            effect->start = now;
+            effect->repeat = ev.value > 0 ? ev.value : 0;
+        }
+    }
+    unsigned low = 0, high = 0;
+    for (unsigned i = 0; i < PAD_EFFECTS; ++i) {
+        PadEffect *effect = &pad->effects[i];
+        if (!effect->repeat) continue;
+        struct ff_replay replay = effect->effect.replay;
+        unsigned period = replay.delay + replay.length;
+        uint64_t elapsed = now - effect->start;
+        if (replay.length && elapsed / period >= effect->repeat) { effect->repeat = 0; continue; }
+        if ((replay.length ? elapsed % period : elapsed) < replay.delay) continue;
+        low += effect->effect.u.rumble.strong_magnitude;
+        high += effect->effect.u.rumble.weak_magnitude;
+    }
+    low = ((low > 65535 ? 65535 : low) * pad->gain / 65535 * 100 + 32767) / 65535;
+    high = ((high > 65535 ? 65535 : high) * pad->gain / 65535 * 100 + 32767) / 65535;
+    if (low == pad->low && high == pad->high && (!(low || high) || now < pad->refresh)) return 0;
+    pad->low = low;
+    pad->high = high;
+    pad->refresh = now + 2000;
+    InputPacket reply = { INPUT_MAGIC, INPUT_PAD_MOTORS, slot, 3u | (low << 24),
+                          high | ((low || high) ? 255u << 8 : 0) };
+    return input_reply(worker, &reply) ? 0 : -1;
+}
+
+static int gamepad_worker(void *context)
+{
+    GamepadWorker *worker = context;
+    Gamepad pads[INPUT_PAD_SLOTS] = {0};
+    for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) pads[i].fd = -1;
+    uint32_t active = 0;
+    int gamepads = 0;
+    InputPacket pkt;
+    for (;;) {
+        int received = next_gamepad(worker, &pkt, active != 0);
+        if (received < 0) break;
+        if (received && pkt.type == INPUT_PAD_QUERY) {
+            InputPacket reply = input_pad_reply(&pkt);
+            gamepads = reply.param1 != 0;
+            if (!input_reply(worker, &reply)) break;
+        } else if (received && gamepads && update_gamepad(worker, pads, &active, &pkt) < 0) break;
+        for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) {
+            if (pads[i].fd < 0) continue;
+            int error = gamepad_feedback(worker, &pads[i], i);
+            if (error < 0) goto done;
+            if (error) {
+                close_gamepad(&pads[i], &active, i);
+                InputPacket reply = input_pad_status(active, (uint32_t)error, i);
+                if (!input_reply(worker, &reply)) goto done;
+            }
+        }
+    }
+done:
+    for (unsigned i = 0; i < INPUT_PAD_SLOTS; ++i) uinput_close(pads[i].fd);
+    return 0;
+}
+
+static void serve(AsbConn *client, int ui_fd)
+{
+    asb_set_timeout(client, 0, 2000);
     /* Tell the host the guest is ready. */
     uint32_t ready = INPUT_READY_MAGIC;
-    if (send_exact(client_fd, &ready, sizeof(ready)) < 0) {
+    if (asb_send(client, &ready, sizeof(ready)) != (int)sizeof(ready)) {
         in_log("send IRDY: %s", strerror(errno));
         return;
     }
 
+    GamepadWorker worker = { .client = client };
+    int text_fd = -1;
+    struct timespec unicode_ready = {0};
+    uid_t text_uid = 0;
+    uint32_t failed_batch = 0;
     uint32_t keyboard_version = 1;
     uint32_t mouse_version = 0;
     int relative_fd = -1;
@@ -527,10 +719,14 @@ static void serve(int client_fd, int ui_fd)
     uint8_t held[KEY_CNT] = {0};
     while (!g_stop) {
         InputPacket pkt;
-        if (recv_exact(client_fd, &pkt, sizeof(pkt)) < 0) break;
+        if (recv_exact(client, &pkt, sizeof(pkt)) < 0) break;
         if (pkt.magic != INPUT_MAGIC) {
             in_log("bad magic 0x%08x — desync, closing", pkt.magic);
             break;
+        }
+        if (pkt.type == INPUT_PAD_QUERY || pkt.type == INPUT_PAD_REMOVE || (pkt.type & 255) == INPUT_PAD_STATE) {
+            if (!queue_gamepad(&worker, &pkt)) break;
+            continue;
         }
         switch (pkt.type) {
         case INPUT_MOUSE_MOVE:
@@ -560,7 +756,7 @@ static void serve(int client_fd, int ui_fd)
                 else if (pkt.param1 >= INPUT_MOUSE_VERSION)
                     reply.param1 = INPUT_MOUSE_VERSION;
             }
-            if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
+            if (!input_reply(&worker, &reply)) goto disconnected;
             mouse_version = reply.param1;
             break;
         }
@@ -577,17 +773,31 @@ static void serve(int client_fd, int ui_fd)
             InputPacket reply = { INPUT_MAGIC, INPUT_MOUSE_POSITION_REPLY,
                 (uint32_t)INT32_MIN, (uint32_t)INT32_MIN, pkt.param1 };
             get_pointer_position(&reply.param1, &reply.param2);
-            if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
+            if (!input_reply(&worker, &reply)) goto disconnected;
             break;
         }
         case INPUT_KEYBOARD_QUERY: {
             if (pkt.param3) break;
             InputPacket reply = { INPUT_MAGIC, INPUT_KEYBOARD_REPLY,
-                pkt.param1 >= INPUT_KEYBOARD_VERSION ? INPUT_KEYBOARD_VERSION : 1,
+                input_keyboard_version(pkt.param1),
                 pkt.param2, 0 };
-            if (send_exact(client_fd, &reply, sizeof(reply)) < 0) goto disconnected;
+            if (!input_reply(&worker, &reply)) goto disconnected;
             release_physical_keys(ui_fd, held);
             keyboard_version = reply.param1;
+            break;
+        }
+        case INPUT_UNICODE: {
+            if (keyboard_version < INPUT_KEYBOARD_UNICODE_VERSION || pkt.param3) break;
+            if (pkt.param2 && pkt.param2 == failed_batch) break;
+            if (pkt.param1 && unicode_ready.tv_sec) {
+                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &unicode_ready, NULL) == EINTR && !g_stop) {}
+                unicode_ready.tv_sec = 0;
+            }
+            if (!commit_text(&text_fd, &text_uid, pkt.param1)) {
+                failed_batch = pkt.param2;
+                InputPacket error = {INPUT_MAGIC, INPUT_UNICODE_ERROR, 0, pkt.param2, 0};
+                if (!input_reply(&worker, &error)) goto disconnected;
+            }
             break;
         }
         case INPUT_KEY_PHYSICAL:
@@ -596,9 +806,20 @@ static void serve(int client_fd, int ui_fd)
             break;
         default: break;
         }
+        if (keyboard_version >= INPUT_KEYBOARD_UNICODE_VERSION &&
+            (pkt.type == INPUT_KEY_PHYSICAL || pkt.type == INPUT_MOUSE_BUTTON)) {
+            clock_gettime(CLOCK_MONOTONIC, &unicode_ready);
+            unicode_ready.tv_nsec += UNICODE_SETTLE_MS * 1000000L;
+            if (unicode_ready.tv_nsec >= 1000000000L) {
+                ++unicode_ready.tv_sec;
+                unicode_ready.tv_nsec -= 1000000000L;
+            }
+        }
     }
 disconnected:
+    if (text_fd >= 0) close(text_fd);
     release_physical_keys(ui_fd, held);
+    stop_gamepads(&worker);
     uinput_close(relative_fd);
 }
 
@@ -622,26 +843,21 @@ int main(void)
     if (ui < 0) return 1;
     in_log("uinput device created");
 
-    int srv = vsock_listen(VSOCK_PORT);
-    if (srv < 0) { uinput_close(ui); return 1; }
-    in_log("listening on vsock :%u", VSOCK_PORT);
+    if (asb_transport_init() != 0) { uinput_close(ui); return 1; }
+    AsbListener *srv = asb_listen(ASB_CH_INPUT);
+    if (!srv) { uinput_close(ui); return 1; }
+    in_log("listening on input channel");
 
     while (!g_stop) {
-        struct sockaddr_vm peer;
-        socklen_t plen = sizeof(peer);
-        int c = accept(srv, (struct sockaddr *)&peer, &plen);
-        if (c < 0) {
-            if (errno == EINTR) continue;
-            in_log("accept: %s", strerror(errno));
-            break;
-        }
-        in_log("client connected (cid=%u)", peer.svm_cid);
-        serve(c, ui);
-        close(c);
+        AsbConn *client = asb_accept(srv, 1000);
+        if (!client) continue;
+        in_log("client connected");
+        serve(client, ui);
+        asb_close(client);
         in_log("client disconnected");
     }
 
-    close(srv);
+    asb_close_listener(srv);
     uinput_close(ui);
     return 0;
 }

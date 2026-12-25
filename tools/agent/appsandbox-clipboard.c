@@ -24,6 +24,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include "../transport/asb_transport.h"   /* AF_HYPERV on PC, ivshmem on Mac */
+#include "../../src/backend_win/clipboard_file.h"
+#include "../transport/asb_clipboard_temp.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "user32.lib")
@@ -98,6 +100,8 @@ typedef struct {
 /* File transfer for CF_HDROP */
 #define CLIP_FILE_CHUNK     (1024 * 1024)  /* 1 MB — HV socket is basically memcpy */
 static wchar_t g_clip_temp_dir[MAX_PATH];
+static wchar_t g_clip_temp_parent[MAX_PATH];
+static AsbClipboardTemp *g_clip_temp;
 
 #pragma pack(push, 1)
 typedef struct {
@@ -117,6 +121,8 @@ typedef struct {
 static ClipFmtEntry g_clip_fmts[CLIP_MAX_FORMATS];
 static int          g_clip_fmt_count = 0;
 static int          g_clip_fetch_idx = 0;
+static CRITICAL_SECTION g_pending_cs;
+static BOOL g_clip_ready;
 
 /* Echo suppression */
 static volatile LONG g_suppress = 0;
@@ -143,6 +149,7 @@ static ClipSizeResp  g_size;
 static volatile LONG g_large_pending = 0;     /* the large-paste dialog is open or queued */
 static volatile LONG g_large_asked = 0;       /* answered for this PC clipboard: don't ask again */
 static wchar_t       g_xfer_dest[MAX_PATH];
+static UINT32        g_xfer_files;            /* files received by this transfer */
 
 /* Message window (created on msg_window_thread) */
 static HWND g_msg_hwnd = NULL;
@@ -208,44 +215,22 @@ static void clip_init_temp_dir(void)
         WTSQueryUserToken(session_id, &user_token)) {
         if (ExpandEnvironmentStringsForUserW(user_token, L"%TEMP%",
                                               tmp, MAX_PATH)) {
-            swprintf_s(g_clip_temp_dir, MAX_PATH, L"%s\\AppSandboxClip", tmp);
+            wcscpy_s(g_clip_temp_parent, MAX_PATH, tmp);
             CloseHandle(user_token);
-            CreateDirectoryW(g_clip_temp_dir, NULL);
-            clip_log("Temp dir: %ls", g_clip_temp_dir);
+            clip_log("Temp dir: %ls", g_clip_temp_parent);
             return;
         }
         CloseHandle(user_token);
     }
 
     /* Fallback: SYSTEM temp (should not normally happen) */
-    GetTempPathW(MAX_PATH, tmp);
-    swprintf_s(g_clip_temp_dir, MAX_PATH, L"%sAppSandboxClip", tmp);
-    CreateDirectoryW(g_clip_temp_dir, NULL);
-    clip_log("Temp dir (fallback): %ls", g_clip_temp_dir);
+    DWORD length = GetTempPathW(MAX_PATH, tmp);
+    if (length && length < MAX_PATH) wcscpy_s(g_clip_temp_parent, MAX_PATH, tmp);
+    else g_clip_temp_parent[0] = 0;
+    clip_log("Temp dir (fallback): %ls", g_clip_temp_parent);
 }
 
 /* ---- File transfer helpers ---- */
-
-static void clip_remove_dir_recursive(const wchar_t *dir)
-{
-    WIN32_FIND_DATAW fd;
-    wchar_t pattern[MAX_PATH];
-    HANDLE h;
-    swprintf_s(pattern, MAX_PATH, L"%s\\*", dir);
-    h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
-    do {
-        wchar_t path[MAX_PATH];
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        swprintf_s(path, MAX_PATH, L"%s\\%s", dir, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            clip_remove_dir_recursive(path);
-        else
-            DeleteFileW(path);
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    RemoveDirectoryW(dir);
-}
 
 static void clip_ensure_parent_dir(const wchar_t *file_path)
 {
@@ -267,56 +252,25 @@ static void clip_ensure_parent_dir(const wchar_t *file_path)
 
 static BOOL clip_path_is_safe(const wchar_t *rel_path)
 {
-    if (wcsstr(rel_path, L"..")) return FALSE;
+    if (wcschr(rel_path, L':')) return FALSE;
     if (rel_path[0] == L'\\' || rel_path[0] == L'/') return FALSE;
     if (wcslen(rel_path) > MAX_PATH - 50) return FALSE;
-    return TRUE;
+    /* Refuse ".." as a path component (Windows ignores trailing dots and spaces);
+       names like "a..b.txt" are fine. */
+    for (const wchar_t *p = rel_path; ; ) {
+        size_t n = wcscspn(p, L"\\/");
+        if (n >= 2 && p[0] == L'.' && p[1] == L'.' && wcsspn(p, L". ") >= n) return FALSE;
+        if (!p[n]) return TRUE;
+        p += n + 1;
+    }
 }
 
-static HGLOBAL clip_build_hdrop_from_temp(void)
+/* Fork: the temp dir only holds a paste-time transfer, so format lists leave it alone. */
+static void clip_drop_temp(void)
 {
-    WIN32_FIND_DATAW fd;
-    wchar_t pattern[MAX_PATH];
-    HANDLE h;
-    wchar_t paths[CLIP_MAX_FORMATS][MAX_PATH];
-    int count = 0;
-    SIZE_T total_size;
-    HGLOBAL hMem;
-    DROPFILES *df;
-    wchar_t *ptr;
-    int i;
-
-    swprintf_s(pattern, MAX_PATH, L"%s\\*", g_clip_temp_dir);
-    h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    do {
-        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
-        swprintf_s(paths[count], MAX_PATH, L"%s\\%s", g_clip_temp_dir, fd.cFileName);
-        count++;
-        if (count >= CLIP_MAX_FORMATS) break;
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    if (count == 0) return NULL;
-
-    total_size = sizeof(DROPFILES);
-    for (i = 0; i < count; i++)
-        total_size += (wcslen(paths[i]) + 1) * sizeof(wchar_t);
-    total_size += sizeof(wchar_t);
-
-    hMem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_size);
-    if (!hMem) return NULL;
-    df = (DROPFILES *)GlobalLock(hMem);
-    if (!df) { GlobalFree(hMem); return NULL; }
-    df->pFiles = sizeof(DROPFILES);
-    df->fWide = TRUE;
-    ptr = (wchar_t *)((BYTE *)df + sizeof(DROPFILES));
-    for (i = 0; i < count; i++) {
-        wcscpy_s(ptr, MAX_PATH, paths[i]);
-        ptr += wcslen(paths[i]) + 1;
-    }
-    *ptr = L'\0';
-    GlobalUnlock(hMem);
-    return hMem;
+    asb_clipboard_temp_discard(g_clip_temp);
+    g_clip_temp = NULL;
+    g_clip_temp_dir[0] = 0;
 }
 
 /* Free all pending format data */
@@ -344,6 +298,9 @@ static void clip_request_next_format(void)
     }
 
     if (g_clip_fetch_idx >= g_clip_fmt_count) {
+        EnterCriticalSection(&g_pending_cs);
+        g_clip_ready = TRUE;
+        LeaveCriticalSection(&g_pending_cs);
         /* All formats fetched — tell msg window to apply */
         clip_log("All %d formats fetched, applying.", g_clip_fmt_count);
         if (g_msg_hwnd)
@@ -372,7 +329,12 @@ static void clip_apply_format_list(void)
 {
     int i;
 
-    if (g_clip_fmt_count == 0) return;
+    EnterCriticalSection(&g_pending_cs);
+    if (!g_clip_ready || g_clip_fmt_count == 0) {
+        LeaveCriticalSection(&g_pending_cs);
+        return;
+    }
+    g_clip_ready = FALSE;
 
     InterlockedExchange(&g_suppress, 1);
 
@@ -380,6 +342,7 @@ static void clip_apply_format_list(void)
         clip_log("clip_apply_format_list: OpenClipboard failed (%lu).", GetLastError());
         InterlockedExchange(&g_suppress, 0);
         clip_free_pending();
+        LeaveCriticalSection(&g_pending_cs);
         return;
     }
 
@@ -404,9 +367,13 @@ static void clip_apply_format_list(void)
         }
     }
 
+    uint64_t owner = (uint64_t)(UINT_PTR)GetClipboardOwner();
+    asb_clipboard_temp_retire_owner(g_msg_hwnd);
+    asb_clipboard_temp_changed(owner);
     CloseClipboard();
     clip_log("Applied %d formats to clipboard.", g_clip_fmt_count);
     clip_free_pending();
+    LeaveCriticalSection(&g_pending_cs);
 }
 
 /* ---- Paste-time file transfer (fork) ---- */
@@ -428,9 +395,22 @@ static BOOL clip_send_msg(UINT32 type, UINT32 format, const void *payload, UINT3
 /* Ask the host for the size of its files, counting at most to limit (0 = all). */
 static BOOL clip_query_size(UINT64 limit, ClipSizeResp *out, DWORD timeout_ms)
 {
+    ULONGLONG end = GetTickCount64() + timeout_ms, now;
+    DWORD wait;
+    MSG msg;
+
+    ZeroMemory(&g_size, sizeof(g_size));   /* a late answer still fills it */
     ResetEvent(g_size_event);
     if (!clip_send_msg(CLIP_MSG_FILE_SIZE_REQ, CF_HDROP, &limit, sizeof(limit))) return FALSE;
-    if (WaitForSingleObject(g_size_event, timeout_ms) != WAIT_OBJECT_0) return FALSE;
+    /* Keep serving sent messages: we own the clipboard, other apps wait on this thread. */
+    for (;;) {
+        now = GetTickCount64();
+        wait = MsgWaitForMultipleObjects(1, &g_size_event, FALSE, now < end ? (DWORD)(end - now) : 0,
+                                         QS_SENDMESSAGE);
+        if (wait != WAIT_OBJECT_0 + 1) break;
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+    }
+    if (wait != WAIT_OBJECT_0) return FALSE;
     *out = g_size;
     return TRUE;
 }
@@ -479,7 +459,8 @@ static BOOL clip_move_to_downloads(void)
     wchar_t pattern[MAX_PATH];
     HANDLE h;
     BOOL ok = TRUE;
-    if (!clip_downloads_dir(g_xfer_dest)) return FALSE;
+    /* No temp = nothing received (and an empty dir name would mean the drive root). */
+    if (!g_clip_temp || !asb_clipboard_temp_prepare(g_clip_temp) || !clip_downloads_dir(g_xfer_dest)) return FALSE;
     swprintf_s(pattern, MAX_PATH, L"%s\\*", g_clip_temp_dir);
     h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
@@ -497,6 +478,13 @@ static BOOL clip_move_to_downloads(void)
     return ok;
 }
 
+static void clip_ask_large(void)
+{
+    clip_log("Paste of more than 1 GB: asking before copying to Downloads.");
+    InterlockedExchange(&g_large_pending, 1);
+    PostMessageW(g_msg_hwnd, WM_CLIP_LARGE_PASTE, 0, 0);
+}
+
 /* Recv thread: the host's file stream for a paste ended (or the connection dropped). */
 static void clip_xfer_finished(BOOL ok)
 {
@@ -506,11 +494,14 @@ static void clip_xfer_finished(BOOL ok)
     if (prev == XFER_SYNC) {
         SetEvent(g_xfer_event);
     } else if (prev == XFER_DETACHED) {
-        BOOL moved = ok && clip_move_to_downloads();
-        clip_remove_dir_recursive(g_clip_temp_dir);
-        CreateDirectoryW(g_clip_temp_dir, NULL);
+        /* Refused as over the limit: the size answer came after we stopped waiting for it. */
+        BOOL ask = ok && !g_clip_temp && g_size.over;
+        BOOL moved = !ask && ok && clip_move_to_downloads();
+        UINT32 missing = g_size.files > g_xfer_files ? g_size.files - g_xfer_files : 0;
+        clip_drop_temp();
+        if (ask) clip_ask_large();
         InterlockedExchange(&g_xfer, XFER_NONE);
-        if (g_msg_hwnd) PostMessageW(g_msg_hwnd, WM_CLIP_XFER_DONE, moved, 0);
+        if (!ask && g_msg_hwnd) PostMessageW(g_msg_hwnd, WM_CLIP_XFER_DONE, moved, missing);
     }
 }
 
@@ -528,18 +519,17 @@ static void clip_render_hdrop(void)
     }
     /* Explorer and others read CF_HDROP again; one dialog per copy on the PC. */
     if (g_large_asked) return;
-    /* No answer = old host; it then refuses over 1 GB itself. */
-    clip_query_size(CLIP_PASTE_LIMIT, &size, CLIP_SIZE_QUICK_MS);
+    /* No answer = old host; it then refuses over 1 GB itself.
+       The Mac host (ivshmem) doesn't know the query and would drop the connection. */
+    if (!asb_transport_is_ivshmem())
+        clip_query_size(CLIP_PASTE_LIMIT, &size, CLIP_SIZE_QUICK_MS);
     if (size.over) {
-        clip_log("Paste of more than 1 GB: asking before copying to Downloads.");
-        InterlockedExchange(&g_large_pending, 1);
-        PostMessageW(g_msg_hwnd, WM_CLIP_LARGE_PASTE, 0, 0);
+        clip_ask_large();
         return;
     }
 
-    clip_remove_dir_recursive(g_clip_temp_dir);
-    CreateDirectoryW(g_clip_temp_dir, NULL);
     ResetEvent(g_xfer_event);
+    g_xfer_files = 0;
     InterlockedExchange(&g_xfer, XFER_SYNC);
     if (!clip_send_msg(CLIP_MSG_FORMAT_DATA_REQ, CF_HDROP, NULL, 0)) {
         InterlockedExchange(&g_xfer, XFER_NONE);
@@ -553,11 +543,19 @@ static void clip_render_hdrop(void)
         return;
     }
     InterlockedExchange(&g_xfer, XFER_NONE);
-    if (g_xfer_ok) {
-        HGLOBAL h = clip_build_hdrop_from_temp();
-        if (h && !SetClipboardData(CF_HDROP, h)) GlobalFree(h);
-        clip_log("Pasted files from the PC.");
+    if (g_xfer_ok && !g_clip_temp && g_size.over) {
+        clip_ask_large();   /* the size answer was too slow for the 3 s wait */
+    } else if (g_xfer_ok && g_clip_temp && asb_clipboard_temp_prepare(g_clip_temp)) {
+        HGLOBAL h = clip_file_build_hdrop(g_clip_temp_dir);
+        if (h && SetClipboardData(CF_HDROP, h)) {
+            asb_clipboard_temp_publish(g_clip_temp, g_msg_hwnd, (uint64_t)(UINT_PTR)GetClipboardOwner());
+            g_clip_temp = NULL;
+            clip_log("Pasted files from the PC.");
+        } else if (h) {
+            GlobalFree(h);
+        }
     }
+    clip_drop_temp();   /* no-op once published */
 }
 
 static void clip_fmt_gb(UINT64 bytes, wchar_t *out, size_t n)
@@ -600,8 +598,7 @@ static void clip_large_paste(void)
         goto out;
     if (g_xfer != XFER_NONE) goto out;
 
-    clip_remove_dir_recursive(g_clip_temp_dir);
-    CreateDirectoryW(g_clip_temp_dir, NULL);
+    g_xfer_files = 0;
     InterlockedExchange(&g_xfer, XFER_DETACHED);
     if (!clip_send_msg(CLIP_MSG_FORMAT_DATA_REQ, CF_HDROP | CLIP_FMT_CONFIRMED, NULL, 0)) {
         InterlockedExchange(&g_xfer, XFER_NONE);
@@ -614,12 +611,17 @@ out:
     InterlockedExchange(&g_large_pending, 0);
 }
 
-static void clip_notify_done(BOOL ok)
+static void clip_notify_done(BOOL ok, UINT32 missing)
 {
     wchar_t msg[MAX_PATH + 128];
-    if (ok) swprintf_s(msg, ARRAYSIZE(msg), L"Done. The files from the PC are in:\n%s", g_xfer_dest);
+    if (ok && missing) {
+        swprintf_s(msg, ARRAYSIZE(msg), L"%u file(s) could not be read on the PC and were NOT copied.\n\nThe others are in:\n%s",
+                   missing, g_xfer_dest);
+        ok = FALSE;   /* warning icon */
+    }
+    else if (ok) swprintf_s(msg, ARRAYSIZE(msg), L"Done. The files from the PC are in:\n%s", g_xfer_dest);
     else wcscpy_s(msg, ARRAYSIZE(msg), L"Copying the files from the PC failed or was interrupted.");
-    clip_log("Large paste finished: %s.", ok ? "ok" : "failed");
+    clip_log("Large paste finished: %s (%u files missing).", ok ? "ok" : "incomplete", missing);
     MessageBoxW(NULL, msg, L"AppSandbox", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING) | MB_SETFOREGROUND | MB_TOPMOST);
 }
 
@@ -628,6 +630,9 @@ static void clip_notify_done(BOOL ok)
 static LRESULT CALLBACK clip_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_DESTROYCLIPBOARD:
+        asb_clipboard_temp_retire_owner(hwnd);
+        return 0;
     case WM_CLIP_APPLY_FMTS:
         clip_log("WM_CLIP_APPLY_FMTS — applying fetched data.");
         clip_apply_format_list();
@@ -639,7 +644,7 @@ static LRESULT CALLBACK clip_msg_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         clip_large_paste();
         return 0;
     case WM_CLIP_XFER_DONE:
-        clip_notify_done((BOOL)wp);
+        clip_notify_done((BOOL)wp, (UINT32)lp);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -699,64 +704,53 @@ static BOOL clip_recv_file_data(AsbConn *s, const ClipHeader *hdr)
     if (hdr->data_size < sizeof(fi)) return FALSE;
     if (!recv_exact(s, &fi, sizeof(fi))) return FALSE;
 
-    if (fi.path_len == 0 || fi.path_len > (MAX_PATH - 1) * sizeof(wchar_t)) {
-        UINT32 skip_hdr = hdr->data_size - (UINT32)sizeof(fi);
-        BYTE skip[4096];
-        while (skip_hdr > 0) {
-            int chunk = skip_hdr > 4096 ? 4096 : (int)skip_hdr;
-            if (!recv_exact(s, skip, chunk)) return FALSE;
-            skip_hdr -= chunk;
-        }
-        { UINT64 rem = fi.file_size;
-          while (rem > 0) { int c = rem > 4096 ? 4096 : (int)rem;
-          if (!recv_exact(s, skip, c)) return FALSE; rem -= c; } }
-        return TRUE;
-    }
+    if (!fi.path_len || fi.path_len > sizeof(rel_path) - sizeof(wchar_t) ||
+        fi.path_len % sizeof(wchar_t) || hdr->data_size != sizeof(fi) + fi.path_len ||
+        fi.is_directory > 1 || (fi.is_directory && fi.file_size)) return FALSE;
 
     if (!recv_exact(s, rel_path, (int)fi.path_len)) return FALSE;
     rel_path[fi.path_len / sizeof(wchar_t)] = L'\0';
 
-    if (!clip_path_is_safe(rel_path)) {
-        BYTE skip[4096];
-        UINT64 rem = fi.file_size;
-        clip_log("Rejected unsafe path.");
-        while (rem > 0) { int c = rem > 4096 ? 4096 : (int)rem;
-          if (!recv_exact(s, skip, c)) return FALSE; rem -= c; }
-        return TRUE;
-    }
+    if (wcslen(rel_path) != fi.path_len / sizeof(wchar_t) || !clip_path_is_safe(rel_path)) return FALSE;
 
+    if (!g_clip_temp) {
+        g_clip_temp = asb_clipboard_temp_create(g_clip_temp_parent);
+        if (!g_clip_temp) return FALSE;
+        wcscpy_s(g_clip_temp_dir, MAX_PATH, asb_clipboard_temp_path(g_clip_temp));
+    }
+    if (wcslen(g_clip_temp_dir) + wcslen(rel_path) + 2 > MAX_PATH) return FALSE;
     swprintf_s(full_path, MAX_PATH, L"%s\\%s", g_clip_temp_dir, rel_path);
 
     if (fi.is_directory) {
         clip_ensure_parent_dir(full_path);
         CreateDirectoryW(full_path, NULL);
     } else {
-        HANDLE hFile;
-        BYTE *chunk;
+        ClipFileWriter file;
         clip_ensure_parent_dir(full_path);
-        chunk = (BYTE *)HeapAlloc(GetProcessHeap(), 0, CLIP_FILE_CHUNK);
-        if (!chunk) return FALSE;
-        hFile = CreateFileW(full_path, GENERIC_WRITE, 0, NULL,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile != INVALID_HANDLE_VALUE) {
+        if (clip_file_writer_open(&file, full_path, fi.file_size)) {
             UINT64 remaining = fi.file_size;
             while (remaining > 0) {
-                DWORD to_read = remaining > CLIP_FILE_CHUNK ? CLIP_FILE_CHUNK : (DWORD)remaining;
-                DWORD written;
-                if (!recv_exact(s, chunk, (int)to_read)) { HeapFree(GetProcessHeap(), 0, chunk); CloseHandle(hFile); return FALSE; }
-                WriteFile(hFile, chunk, to_read, &written, NULL);
+                DWORD to_read = remaining > CLIP_FILE_BUFFER_SIZE ? CLIP_FILE_BUFFER_SIZE : (DWORD)remaining;
+                if (!recv_exact(s, file.buffer, (int)to_read)) {
+                    clip_file_writer_abort(&file);
+                    return FALSE;
+                }
+                if (!clip_file_writer_write(&file, to_read)) {
+                    clip_log("File write failed (%lu).", GetLastError());
+                    clip_file_writer_abort(&file);
+                    return FALSE;
+                }
                 remaining -= to_read;
             }
-            CloseHandle(hFile);
-        } else {
-            UINT64 remaining = fi.file_size;
-            while (remaining > 0) {
-                int c = remaining > CLIP_FILE_CHUNK ? CLIP_FILE_CHUNK : (int)remaining;
-                if (!recv_exact(s, chunk, c)) { HeapFree(GetProcessHeap(), 0, chunk); return FALSE; }
-                remaining -= c;
+            if (!clip_file_writer_finish(&file)) {
+                clip_log("File completion failed (%lu).", GetLastError());
+                return FALSE;
             }
+            g_xfer_files++;
+        } else {
+            clip_log("File creation failed (%lu).", GetLastError());
+            return FALSE;
         }
-        HeapFree(GetProcessHeap(), 0, chunk);
     }
     return TRUE;
 }
@@ -807,7 +801,7 @@ static DWORD WINAPI recv_thread_proc(LPVOID param)
             UINT32 count, i;
             int off;
 
-            if (hdr.data_size > sizeof(buf)) goto done;
+            if (hdr.data_size < 4 || hdr.data_size > sizeof(buf)) goto done;
             if (!recv_exact(s, buf, (int)hdr.data_size)) goto done;
 
             if (!g_sync_enabled) {
@@ -819,6 +813,8 @@ static DWORD WINAPI recv_thread_proc(LPVOID param)
             if (count > CLIP_MAX_FORMATS) count = CLIP_MAX_FORMATS;
             off = 4;
 
+            EnterCriticalSection(&g_pending_cs);
+            g_clip_ready = FALSE;
             clip_free_pending();
             g_clip_fmt_count = 0;
             InterlockedExchange(&g_large_asked, 0);   /* new PC clipboard */
@@ -849,14 +845,9 @@ static DWORD WINAPI recv_thread_proc(LPVOID param)
                 g_clip_fmt_count++;
             }
             g_clip_fetch_idx = 0;
+            LeaveCriticalSection(&g_pending_cs);
 
             clip_log("Received format list (%u formats), fetching data...", g_clip_fmt_count);
-
-            /* Clean temp dir for potential file transfers (not while a paste is still copying) */
-            if (g_xfer == XFER_NONE) {
-                clip_remove_dir_recursive(g_clip_temp_dir);
-                CreateDirectoryW(g_clip_temp_dir, NULL);
-            }
 
             /* Start fetching format data one at a time */
             clip_request_next_format();
@@ -867,49 +858,42 @@ static DWORD WINAPI recv_thread_proc(LPVOID param)
             int idx = g_clip_fetch_idx;
             clip_log("Data response for format %u (%u bytes).", hdr.format, hdr.data_size);
 
-            /* Fork: end marker of a paste-time file transfer. */
-            if (hdr.format == CF_HDROP && hdr.data_size == 0 &&
-                (g_xfer == XFER_SYNC || g_xfer == XFER_DETACHED)) {
+            /* Fork: files are only requested on paste, so a CF_HDROP response is
+               always the end marker of that transfer. */
+            if (hdr.format == CF_HDROP) {
+                if (hdr.data_size || (g_xfer != XFER_SYNC && g_xfer != XFER_DETACHED)) goto done;
                 clip_xfer_finished(TRUE);
                 break;
             }
 
-            if (idx >= 0 && idx < g_clip_fmt_count) {
-                if (hdr.format == CF_HDROP && hdr.data_size == 0) {
-                    g_clip_fmts[idx].is_hdrop = TRUE;
-                } else if (hdr.data_size > 0 && hdr.data_size <= CLIP_MAX_PAYLOAD) {
-                    BYTE *data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, hdr.data_size);
-                    if (data && recv_exact(s, data, (int)hdr.data_size)) {
-                        g_clip_fmts[idx].data = data;
-                        g_clip_fmts[idx].data_size = hdr.data_size;
-                    } else {
-                        if (data) HeapFree(GetProcessHeap(), 0, data);
-                    }
+            if (idx < 0 || idx >= g_clip_fmt_count ||
+                hdr.format != g_clip_fmts[idx].remote_id || hdr.data_size > CLIP_MAX_PAYLOAD) goto done;
+            if (hdr.data_size > 0) {
+                BYTE *data = (BYTE *)HeapAlloc(GetProcessHeap(), 0, hdr.data_size);
+                if (data && recv_exact(s, data, (int)hdr.data_size)) {
+                    EnterCriticalSection(&g_pending_cs);
+                    g_clip_fmts[idx].data = data;
+                    g_clip_fmts[idx].data_size = hdr.data_size;
+                    LeaveCriticalSection(&g_pending_cs);
+                } else {
+                    if (data) HeapFree(GetProcessHeap(), 0, data);
+                    goto done;
                 }
-                g_clip_fetch_idx++;
-                clip_request_next_format();
             }
+            g_clip_fetch_idx++;
+            clip_request_next_format();
             break;
         }
 
-        case CLIP_MSG_FILE_DATA:
-            CreateDirectoryW(g_clip_temp_dir, NULL);
+        case CLIP_MSG_FILE_DATA: {
+            if (g_xfer != XFER_SYNC && g_xfer != XFER_DETACHED) goto done;
             if (!clip_recv_file_data(s, &hdr)) goto done;
             break;
+        }
 
         case CLIP_MSG_FILE_SIZE_RESP: {
-            ClipSizeResp r = {0};
-            UINT32 used = 0;
-            BYTE skip[256];
-            if (hdr.data_size >= sizeof(r)) {
-                if (!recv_exact(s, &r, sizeof(r))) goto done;
-                used = sizeof(r);
-            }
-            while (used < hdr.data_size) {
-                int c = hdr.data_size - used > sizeof(skip) ? (int)sizeof(skip) : (int)(hdr.data_size - used);
-                if (!recv_exact(s, skip, c)) goto done;
-                used += c;
-            }
+            ClipSizeResp r;
+            if (hdr.format != CF_HDROP || hdr.data_size != sizeof(r) || !recv_exact(s, &r, sizeof(r))) goto done;
             g_size = r;
             SetEvent(g_size_event);
             break;
@@ -963,11 +947,20 @@ static void handle_client(AsbConn *s)
     WaitForSingleObject(recv_th, INFINITE);
     CloseHandle(recv_th);
 
+    /* Under the lock so no sender is still using s when it gets closed. */
+    EnterCriticalSection(&g_send_cs);
     g_client_sock = NULL;
+    LeaveCriticalSection(&g_send_cs);
+    EnterCriticalSection(&g_pending_cs);
+    g_clip_ready = FALSE;
     clip_free_pending();
     g_clip_fmt_count = 0;
+    LeaveCriticalSection(&g_pending_cs);
+    /* Fork: wake a paste waiting on the host, for a size or for files. */
+    ZeroMemory(&g_size, sizeof(g_size));
+    SetEvent(g_size_event);
     if (g_xfer == XFER_SYNC || g_xfer == XFER_DETACHED) clip_xfer_finished(FALSE);
-    clip_remove_dir_recursive(g_clip_temp_dir);
+    asb_clipboard_temp_retire_owner(g_msg_hwnd);
     clip_log("Client disconnected.");
 }
 
@@ -983,8 +976,10 @@ int main(void)
              WTSGetActiveConsoleSessionId());
 
     InitializeCriticalSection(&g_send_cs);
+    InitializeCriticalSection(&g_pending_cs);
     g_clip_fetch_idx = 0;
     clip_init_temp_dir();
+    asb_clipboard_temp_collect(g_clip_temp_parent);
 
     g_xfer_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_size_event = CreateEventW(NULL, TRUE, FALSE, NULL);

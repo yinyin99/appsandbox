@@ -1,10 +1,24 @@
 #include "api_contract.h"
 #include "api_operations.h"
+#include "asb_vm_id.h"
+#include "asb_events.h"
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
+
+void asb_api_log_endpoints(unsigned port)
+{
+    const char *names[]={"API","MCP"},*paths[]={"/v1","/mcp"};
+    for (unsigned i=0;i<2;++i) {
+        char message[128];
+        snprintf(message,sizeof(message),"%s: http://127.0.0.1:%u%s",names[i],port,paths[i]);
+        CoreVmEvent event={0};
+        event.type=CORE_VM_EVENT_LOG;event.str_value=message;
+        asb_events_emit(&event);
+    }
+}
 
 static char *write_string(char *out,const char *text)
 {
@@ -33,7 +47,7 @@ static int input_boolean(const ApiJson *json,int object,const wchar_t *key,int *
     return api_json_bool(json,token,value);
 }
 
-uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],int *count)
+uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],int *count,int allow_unicode)
 {
     int array=api_json_field(json,0,L"actions"),total=0;*count=0;
     if (array<0 || json->tokens[array].type!=API_JSON_ARRAY) return 87;
@@ -49,6 +63,7 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
                 a->height<2 || a->height>4320 || a->x<0 || a->x>=a->width || a->y<0 || a->y>=a->height || a->button<0 || a->button>2) return 87;
         } else if (!wcscmp(type,L"text") || !wcscmp(type,L"unicode")) {
             a->type=!wcscmp(type,L"unicode")?INPUT_UNICODE:ASB_API_TEXT;
+            if (a->type==INPUT_UNICODE && !allow_unicode) return 120;
             a->text=calloc(8193,sizeof(wchar_t));if (!a->text) return 8;
             if (!api_json_string(json,api_json_field(json,token,L"text"),a->text,8193)) return 87;
             int length=0;
@@ -65,12 +80,68 @@ uint32_t asb_api_parse_input(const ApiJson *json,AsbApiInputAction actions[128],
             a->type=INPUT_MOUSE_BUTTON;
             if (!input_integer(json,token,L"button",&a->button,0,0) || a->button<0 || a->button>2 ||
                 !input_boolean(json,token,L"down",&a->down,1)) return 87;
+        } else if (!wcscmp(type,L"gamepad")) {
+            int slot,connected,lx,ly,rx,ry,lt,rt;
+            if (!input_integer(json,token,L"slot",&slot,0,0) || slot<0 || slot>=4 ||
+                !input_boolean(json,token,L"connected",&connected,1) ||
+                !input_integer(json,token,L"lx",&lx,0,0) || lx<-32768 || lx>32767 ||
+                !input_integer(json,token,L"ly",&ly,0,0) || ly<-32768 || ly>32767 ||
+                !input_integer(json,token,L"rx",&rx,0,0) || rx<-32768 || rx>32767 ||
+                !input_integer(json,token,L"ry",&ry,0,0) || ry<-32768 || ry>32767 ||
+                !input_integer(json,token,L"lt",&lt,0,0) || lt<0 || lt>1023 ||
+                !input_integer(json,token,L"rt",&rt,0,0) || rt<0 || rt>1023) return 87;
+            uint32_t mask=0;
+            int buttons=api_json_field(json,token,L"buttons");
+            if (buttons!=-1) {
+                if (buttons<0 || json->tokens[buttons].type!=API_JSON_ARRAY) return 87;
+                static const wchar_t *const names[]={L"menu",L"view",L"a",L"b",L"x",L"y",L"up",L"down",
+                    L"left",L"right",L"lb",L"rb",L"ls",L"rs",L"guide",L"share"};
+                for (int j=buttons+1;j<json->tokens[buttons].next;j=json->tokens[j].next) {
+                    wchar_t name[16];unsigned bit=0;
+                    if (!api_json_string(json,j,name,16)) return 87;
+                    while (bit<16 && wcscmp(name,names[bit])) ++bit;
+                    if (bit==16 || (mask&(1u<<bit))) return 87;
+                    mask|=1u<<bit;
+                }
+            }
+            if (!connected && (mask || lx || ly || rx || ry || lt || rt)) return 87;
+            a->type=INPUT_PAD_STATE;
+            a->pad=input_pad_state(slot,mask,lt,rt,lx,ly,rx,ry);
+            if (!connected) a->pad=(InputPacket){INPUT_MAGIC,INPUT_PAD_REMOVE,(uint32_t)slot,0,0};
         } else if (!wcscmp(type,L"scroll")) {
             a->type=INPUT_MOUSE_WHEEL;
             if (!input_integer(json,token,L"delta",&a->delta,0,1) || a->delta < -12000 || a->delta>12000) return 87;
         } else return 87;
     }
     return *count?0:87;
+}
+
+int asb_api_gamepads_json(const AsbGamepadStatus *pads,char *out,size_t capacity)
+{
+    for (unsigned i=0;i<INPUT_PAD_SLOTS;++i) {
+        const uint8_t *m=(const uint8_t *)pads->motors[i];
+        int n=snprintf(out,capacity,"%c{\"slot\":%u,\"attached\":%s,\"active\":%s,\"motorSequence\":%u,"
+            "\"low\":%u,\"high\":%u,\"leftTrigger\":%u,\"rightTrigger\":%u,\"durationMs\":%u}%s",
+            i?',':'[',i,pads->attached&(1u<<i)?"true":"false",pads->active&(1u<<i)?"true":"false",
+            pads->motor_sequence[i],m[3],m[4],m[1],m[2],m[5]*10u,i+1==INPUT_PAD_SLOTS?"]":"");
+        if (n<0 || (size_t)n>=capacity) return 0;
+        out+=n;capacity-=n;
+    }
+    return 1;
+}
+
+uint32_t asb_api_input_devices(const AsbApiInputAction *actions,int count)
+{
+    uint32_t devices=0;
+    for (int i=0;i<count;++i) {
+        if (actions[i].type!=INPUT_PAD_STATE) devices|=ASB_BATCH_DESKTOP;
+        else {
+            uint32_t slot;InputPadState state;
+            if (!input_pad_decode(&actions[i].pad,&slot,&state)) return 0;
+            devices|=ASB_BATCH_GAMEPAD(slot);
+        }
+    }
+    return devices;
 }
 
 static uint32_t input_send(void *context,const AsbApiInputOps *ops,uint32_t type,uint32_t a,uint32_t b,uint32_t c)
@@ -81,6 +152,14 @@ static uint32_t input_send(void *context,const AsbApiInputOps *ops,uint32_t type
 uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *context,const AsbApiInputOps *ops)
 {
     uint32_t error=0;
+    if (ops->session_unicode && count>1 && actions[0].type!=INPUT_UNICODE) {
+        for (int i=1;i<count;++i) {
+            if (actions[i].type!=INPUT_UNICODE) continue;
+            error=input_send(context,ops,INPUT_UNICODE,0,0,0);
+            if (!error) error=ops->barrier(context,0);
+            break;
+        }
+    }
     for (int i=0;i<count && !error;++i) {
         const AsbApiInputAction *a=&actions[i];
         if (a->type==INPUT_MOUSE_MOVE || a->type==ASB_API_CLICK) {
@@ -103,13 +182,15 @@ uint32_t asb_api_perform_input(const AsbApiInputAction *actions,int count,void *
                     error=ops->text(context,scalar);
                 }
                 ops->sleep(20);
-                if (!error && !(++sent%32)) error=ops->barrier(context);
+                if (!error && !(++sent%32)) error=ops->barrier(context,0);
             }
-        } else if (a->type==INPUT_KEY_PHYSICAL)
+        } else if (a->type==INPUT_PAD_STATE) error=ops->send(context,&a->pad);
+        else if (a->type==INPUT_KEY_PHYSICAL)
             error=input_send(context,ops,a->type,0,(uint32_t)a->scan,(a->extended?INPUT_KEY_EXTENDED:0)|(a->down?0:INPUT_KEY_UP));
         else if (a->type==INPUT_MOUSE_BUTTON) error=input_send(context,ops,a->type,(uint32_t)a->button,(uint32_t)a->down,0);
         else error=input_send(context,ops,a->type,(uint32_t)a->delta,0,0);
-        if (!error) error=ops->barrier(context);
+        if (!error && (a->type!=INPUT_PAD_STATE || i+1==count || actions[i+1].type!=INPUT_PAD_STATE))
+            error=ops->barrier(context,a->type==INPUT_PAD_STATE);
     }
     return error;
 }
@@ -137,6 +218,7 @@ AsbApiOperationError asb_api_operation_error(uint32_t error,int input_operation)
         (AsbApiOperationError){403,"permission_denied","The guest has not granted access to the requested feature."};
     case 1223:return (AsbApiOperationError){410,"agent_cancelled","The user stopped this work. Finish it and do not start it again without a new user instruction."};
     case 1460:case 258:return (AsbApiOperationError){504,"timeout","The operation timed out waiting for the guest."};
+    case ASB_SSH_SESSION_LIMIT:return (AsbApiOperationError){409,"ssh_session_limit_reached","All host SSH sessions are in use. Read completed sessions through exit or close an unused session with ssh_close."};
     case 21:case 170:return (AsbApiOperationError){409,"not_ready","The VM input channel or requested operation is not ready."};
     case 1168:return (AsbApiOperationError){404,"not_found","The requested session was not found for this VM."};
     case 50:return (AsbApiOperationError){501,"not_supported","This text cannot be represented with the host keyboard layout. Use physical key actions."};
@@ -225,6 +307,40 @@ static int schema_valid(const ApiJson *catalog,int schema,const ApiJson *request
     return 1;
 }
 
+int asb_api_validate_grid(const wchar_t *settings,const wchar_t *state)
+{
+    ApiJson change,grid;
+    ApiJsonToken args[ASB_GRID_MAX_PANES+16],tokens[ASB_GRID_MAX_PANES*12+32];
+    if (!settings || !state || !api_json_parse(&change,settings,args,ASB_GRID_MAX_PANES+16) || change.count<2 ||
+        !api_json_parse(&grid,state,tokens,ASB_GRID_MAX_PANES*12+32)) return 0;
+    int share=api_json_field(&change,0,L"mainPercent"),percent;
+    if (share>=0 && (!api_json_int(&change,share,&percent) || percent%5)) return 0;
+    int panes=api_json_field(&grid,0,L"panes"),order=api_json_field(&change,0,L"order");
+    int focus=api_json_field(&change,0,L"expandedVmId");
+    if (panes<0 || tokens[panes].type!=API_JSON_ARRAY) return 0;
+    wchar_t ids[ASB_GRID_MAX_PANES][ASB_VM_ID_TEXT_SIZE],id[ASB_VM_ID_TEXT_SIZE];
+    int count=0,used[ASB_GRID_MAX_PANES]={0};
+    for (int i=panes+1;i<tokens[panes].next;i=tokens[i].next) {
+        if (count==ASB_GRID_MAX_PANES ||
+            !api_json_string(&grid,api_json_field(&grid,i,L"vmId"),ids[count],ASB_VM_ID_TEXT_SIZE)) return 0;
+        ++count;
+    }
+    if (order>=0) for (int i=order+1;i<args[order].next;i=args[i].next) {
+        if (!api_json_string(&change,i,id,ASB_VM_ID_TEXT_SIZE)) return 0;
+        int j=0;
+        while (j<count && wcscmp(id,ids[j])) ++j;
+        if (j==count || used[j]) return 0;
+        used[j]=1;
+    }
+    if (focus>=0) {
+        if (!api_json_string(&change,focus,id,ASB_VM_ID_TEXT_SIZE)) return 0;
+        if (!wcscmp(id,L"all")) return 1;
+        for (int i=0;i<count;++i) if (!wcscmp(id,ids[i])) return 1;
+        return 0;
+    }
+    return 1;
+}
+
 int asb_api_validate_request(const char *method,const char *path,const wchar_t *body)
 {
     if (!method || !path || !asb_api_validate_body(body)) return 0;
@@ -241,11 +357,11 @@ int asb_api_validate_request(const char *method,const char *path,const wchar_t *
     const char *source=asb_api_operations_json();
     size_t size=strlen(source)+1;
     wchar_t *wide=calloc(size,sizeof(*wide));
-    ApiJsonToken *tokens=calloc(8192,sizeof(*tokens)),*values=calloc(8192,sizeof(*values));
+    ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens)),*values=calloc(ASB_API_JSON_TOKENS,sizeof(*values));
     ApiJson catalog,request;int valid=wide && tokens && values;
     if (valid) {
         for (size_t i=0;i<size;++i) wide[i]=(unsigned char)source[i];
-        valid=api_json_parse(&catalog,wide,tokens,8192) && api_json_parse(&request,body && *body?body:L"{}",values,8192);
+        valid=api_json_parse(&catalog,wide,tokens,ASB_API_JSON_TOKENS) && api_json_parse(&request,body && *body?body:L"{}",values,ASB_API_JSON_TOKENS);
     }
     if (valid) {
         int array=api_json_field(&catalog,0,L"operations");
@@ -261,7 +377,7 @@ int asb_api_validate_request(const char *method,const char *path,const wchar_t *
             wchar_t operation[64];
             if (valid && api_json_string(&catalog,api_json_field(&catalog,i,L"name"),operation,64) && !wcscmp(operation,L"input")) {
                 AsbApiInputAction actions[128]={0};int count=0;
-                valid=asb_api_parse_input(&request,actions,&count)==0;
+                valid=asb_api_parse_input(&request,actions,&count,1)==0;
                 for (int action=0;action<count;++action) free(actions[action].text);
             }
             break;
@@ -275,12 +391,16 @@ typedef struct { const wchar_t *name;int type;size_t limit; } Field;
 static const Field fields[]={
     {L"ramMb",API_JSON_NUMBER,0},{L"hddGb",API_JSON_NUMBER,0},
     {L"cpuCores",API_JSON_NUMBER,0},{L"gpuMode",API_JSON_NUMBER,0},
+    {L"gpuMemoryMb",API_JSON_NUMBER,0},
     {L"networkMode",API_JSON_NUMBER,0},{L"snapIndex",API_JSON_NUMBER,0},
     {L"branchIndex",API_JSON_NUMBER,0},{L"timeoutMs",API_JSON_NUMBER,0},
     {L"sshEnabled",API_JSON_TRUE,0},{L"sshDeployKey",API_JSON_TRUE,0},
     {L"testMode",API_JSON_TRUE,0},{L"isTemplate",API_JSON_TRUE,0},
     {L"openDisplay",API_JSON_TRUE,0},{L"force",API_JSON_TRUE,0},
-    {L"closeStdin",API_JSON_TRUE,0},
+    {L"closeStdin",API_JSON_TRUE,0},{L"pty",API_JSON_TRUE,0},
+    {L"automaticallyDisableExtraDisplays",API_JSON_TRUE,0},
+    {L"fullscreen",API_JSON_TRUE,0},
+    {L"hdrEnabled",API_JSON_TRUE,0},
     {L"name",API_JSON_STRING,255},{L"osType",API_JSON_STRING,31},
     {L"imagePath",API_JSON_STRING,259},{L"diskDirectory",API_JSON_STRING,259},
     {L"templateName",API_JSON_STRING,255},{L"templateId",API_JSON_STRING,25},
@@ -291,9 +411,9 @@ static const Field fields[]={
 
 int asb_api_validate_body(const wchar_t *body)
 {
-    ApiJson json;ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));
+    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
     if (!tokens) return 0;
-    int valid=api_json_parse(&json,body && body[0]?body:L"{}",tokens,8192) &&
+    int valid=api_json_parse(&json,body && body[0]?body:L"{}",tokens,ASB_API_JSON_TOKENS) &&
         tokens[0].type==API_JSON_OBJECT;
     wchar_t *decoded=NULL;
     if (valid) {
@@ -350,6 +470,19 @@ int asb_api_validate_start_options(int snapshot,int branch,int named_branch)
     return 1;
 }
 
+static uint64_t route_session_id(const wchar_t *digits)
+{
+    uint64_t id=0;
+    for (int i=0;i<16;++i) {
+        unsigned c=(unsigned)digits[i];
+        if (c>='0' && c<='9') c-='0';
+        else if (c>='a' && c<='f') c-='a'-10;
+        else return 0;
+        id=(id<<4)|c;
+    }
+    return id;
+}
+
 const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uint64_t *session_id)
 {
     int get=!strcmp(method,"GET"),post=!strcmp(method,"POST"),del=!strcmp(method,"DELETE");
@@ -359,15 +492,16 @@ const wchar_t *asb_api_headless_route(const char *method,const wchar_t *path,uin
     if (!wcscmp(path,L"input/control")) return post?L"request_control":del?L"finish":NULL;
     if (post && !wcscmp(path,L"input/wait")) return L"wait_control";
     if (post && !wcscmp(path,L"ssh/sessions")) return L"ssh_open";
+    if (post && !wcscmp(path,L"files/list")) return L"file_list";
+    if (!wcscmp(path,L"files/transfers")) return post?L"file_transfer_start":get?L"file_transfer_list":NULL;
+    if (post && !wcscmp(path,L"files/transfers/batch")) return L"file_transfer_batch";
+    if (!wcsncmp(path,L"files/transfers/ft-",19) && wcslen(path)==35) {
+        uint64_t id=route_session_id(path+19);
+        if (!id || (!get && !del)) return NULL;
+        *session_id=id;return get?L"file_transfer_status":L"file_transfer_cancel";
+    }
     if (!wcsncmp(path,L"ssh/sessions/ssh-",17) && wcslen(path)>=33) {
-        uint64_t id=0;
-        for (int i=17;i<33;++i) {
-            unsigned c=(unsigned)path[i];
-            if (c>='0' && c<='9') c-='0';
-            else if (c>='a' && c<='f') c-='a'-10;
-            else return NULL;
-            id=(id<<4)|c;
-        }
+        uint64_t id=route_session_id(path+17);
         if (!id) return NULL;
         const wchar_t *operation=!path[33]?(get?L"ssh_read":post?L"ssh_write":del?L"ssh_close":NULL):
             post && !wcscmp(path+33,L"/read")?L"ssh_read":NULL;
@@ -405,27 +539,29 @@ int asb_api_snapshot_route(const char *method,const wchar_t *path,int *snapshot,
 const char *asb_api_capabilities_json(int windows_host)
 {
     return windows_host?
-        "{\"snapshots\":true,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":true,"
-        "\"guestOs\":[\"Windows\",\"Linux\"],\"templateGuestOs\":[\"Windows\"],\"networkModes\":[0,1,2,3]}":
-        "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,"
-        "\"guestOs\":[\"Windows\",\"macOS\"],\"templateGuestOs\":[\"Windows\",\"macOS\"],\"networkModes\":[1]}";
+        "{\"snapshots\":true,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":true,\"diskResize\":true,\"fileTransfers\":true,"
+        "\"guestOs\":[\"windows11\",\"ubuntu2604lts\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\"},"
+        "\"templateGuestOs\":[\"windows11\"],\"networkModes\":[0,1,2,3]}":
+        "{\"snapshots\":false,\"templates\":true,\"screenshots\":true,\"input\":true,\"sshSessions\":true,\"gpuSelection\":false,\"diskResize\":true,\"fileTransfers\":true,"
+        "\"guestOs\":[\"windows11\",\"ubuntu2604lts\",\"macos27\"],\"guestOsNames\":{\"windows11\":\"Windows 11\",\"ubuntu2604lts\":\"Ubuntu 26.04 LTS\",\"macos27\":\"macOS 27\"},"
+        "\"templateGuestOs\":[\"windows11\",\"macos27\"],\"networkModes\":[1]}";
 }
 
 uint32_t asb_api_guest_support(int windows_host,const wchar_t *os_type,int is_template)
 {
-    wchar_t lower[16];size_t length=os_type?wcslen(os_type):0;
-    if (!length || length>=16) return 87;
-    for (size_t i=0;i<=length;++i) lower[i]=os_type[i]>='A' && os_type[i]<='Z'?os_type[i]+('a'-'A'):os_type[i];
-    if (!wcscmp(lower,L"windows")) return 0;
-    if (!wcscmp(lower,L"linux")) return windows_host && !is_template?0:120;
-    if (!wcscmp(lower,L"macos")) return windows_host?120:0;
+    const AsbApiGuestOs *guest=asb_api_guest_os(os_type);
+    if (!guest) return 87;
+    if (!wcscmp(guest->backend,L"Windows")) return 0;
+    if (!wcscmp(guest->backend,L"Linux")) return is_template?120:0;
+    if (!wcscmp(guest->backend,L"macOS")) return windows_host?120:0;
     return 87;
 }
 
 const char *asb_api_vm_fields_json(void)
 {
-    return "[\"id\",\"name\",\"osType\",\"diskDirectory\",\"state\",\"running\","
+    return "[\"id\",\"name\",\"osType\",\"osName\",\"diskDirectory\",\"state\",\"running\","
         "\"agentOnline\",\"installComplete\",\"building\",\"progress\",\"sshState\","
         "\"sshPort\",\"ramMb\",\"hddGb\",\"cpuCores\",\"gpuMode\",\"networkMode\","
-        "\"displayOpen\",\"gpuId\",\"gpuName\"]";
+        "\"displayOpen\",\"gpuId\",\"gpuName\",\"diskResizeSupported\",\"fileTransferSupported\","
+        "\"agentVersion\"]";
 }

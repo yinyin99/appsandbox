@@ -7,7 +7,7 @@
 set -e
 SRC="$SRCROOT/vendor/qemu-ivshmem/dist"
 DST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/qemu"
-if [ ! -d "$SRC" ]; then echo "warning: $SRC not found; QEMU not embedded"; exit 0; fi
+[ -x "$SRC/bin/vmnet-io" ] || { echo "ERROR: vendored vmnet-io not found or not executable" >&2; exit 1; }
 
 rm -rf "$DST"
 mkdir -p "$DST/bin" "$DST/lib" "$DST/share/qemu"
@@ -30,12 +30,11 @@ for f in "$SRC"/lib/*.dylib;    do [ -e "$f" ] || continue; cp "$f" "$DST/lib/";
 SIGN=(codesign --force --sign -)
 for d in "$DST"/lib/*.dylib; do [ -e "$d" ] && "${SIGN[@]}" "$d"; done
 "${SIGN[@]}" --entitlements "$SRCROOT/vendor/qemu-ivshmem/qemu.entitlements" "$DST/bin/qemu-system-aarch64"
+cp "$SRC/bin/vmnet-io" "$DST/bin/vmnet-io"
+"${SIGN[@]}" "$DST/bin/vmnet-io"
 
 cp "$SRC"/share/qemu/*.gz "$DST/share/qemu/" 2>/dev/null || true
 
-# License notices + written offer + version manifest travel in the bundle. The actual source
-# tarballs stay in the repo's source-mirror/ (referenced by the written offer), NOT bundled —
-# keeps the app small while staying GPL/LGPL compliant.
 VEN="$SRCROOT/vendor/qemu-ivshmem"
 [ -d "$VEN/LICENSES" ]          && { rm -rf "$DST/LICENSES"; cp -R "$VEN/LICENSES" "$DST/LICENSES"; }
 [ -f "$VEN/WRITTEN_OFFER.txt" ] && cp "$VEN/WRITTEN_OFFER.txt" "$DST/WRITTEN_OFFER.txt"

@@ -3,12 +3,16 @@
 
 /* ---- State ---- */
 let vms = [];
-let selectedVm = -1;
+let selectedVm = null;
 let selectedSnap = new Map();
 let editVmState = null;
+let vmEditRequestId = 0;
+let pendingVmEdit = null;
 let snapshotModal = null;
 let pendingConfirm = null; /* {resolve} */
 let minSizeReported = false;
+let lastRowsHeight = 0;
+let lastMaxRowsHeight = 0;
 let lastHostInfo = null;
 let diskSpaceInfo = null;
 let diskSpaceRequestId = 0;
@@ -16,24 +20,11 @@ let diskSpaceTimer = null;
 let diskSpacePending = false;
 let diskDirectoryBeforeEdit = null;
 let rowCache = {};
-let rowSigCache = {};
-
-/* ---- Collapsible sections ---- */
-function toggleSection(id) {
-    var section = document.getElementById(id);
-    var collapsed = section.classList.toggle('collapsed');
-    localStorage.setItem('collapse_' + id, collapsed ? '1' : '0');
-}
-(function restoreCollapse() {
-    var defaults = { 'log-section': '1' };
-    Object.keys(defaults).forEach(function(id) {
-        var val = localStorage.getItem('collapse_' + id);
-        if (val === null) val = defaults[id];
-        if (val === '1') document.getElementById(id).classList.add('collapsed');
-    });
-})();
+let vmContextTarget = null;
 
 const netNames = ['None', 'NAT', 'External', 'Internal'];
+const metalGpuId = 'appsandbox-metal';
+let createGpuAutomatic = true;
 
 /* ---- Message bridge ----
  *
@@ -47,26 +38,6 @@ const netNames = ['None', 'NAT', 'External', 'Internal'];
  * is the existing, tested route — onHostMessage is simply wired into the
  * same listener.
  */
-
-var hostBridge = (function() {
-    var isWebView2 = !!(window.chrome && window.chrome.webview);
-    var isWKWebView = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.host);
-
-    function send(action, data) {
-        var msg = Object.assign({ action: action }, data || {});
-        if (isWebView2) {
-            window.chrome.webview.postMessage(msg);
-        } else if (isWKWebView) {
-            /* WKWebView only accepts JSON-serializable values; strings round-trip
-             * most reliably so we hand the native side the raw JSON text. */
-            window.webkit.messageHandlers.host.postMessage(JSON.stringify(msg));
-        } else {
-            console.warn('[hostBridge] no native host available; dropping', msg);
-        }
-    }
-
-    return { send: send, isWebView2: isWebView2, isWKWebView: isWKWebView, isMac: isWKWebView };
-})();
 
 function sendCmd(action, data) {
     if (data && data.vmId && vmIndexById(data.vmId) < 0) return;
@@ -88,28 +59,27 @@ if (hostBridge.isMac) {
     for (var i = 0; i < hide.length; i++) hide[i].style.display = 'none';
 }
 
-/* OS Type dropdown: drop guest types that aren't available on this host.
- * Windows host: macOS unavailable (Apple Virtualization is Mac-only).
- * macOS host:   Linux unavailable (Windows IS supported — QEMU+ivshmem). */
-{
-    var unavailable = hostBridge.isMac ? ['Linux'] : ['macOS'];
-    unavailable.forEach(function(v) {
-        var opt = document.querySelector('#os-type option[value="' + v + '"]');
-        if (opt) opt.remove();
-    });
+if (!hostBridge.isMac) {
+    var macOsOption = document.querySelector('#os-type input[value="macos27"]');
+    if (macOsOption) macOsOption.closest('label').remove();
+}
+
+function selectedOsType() {
+    return document.querySelector('#os-type input:checked').value;
 }
 
 function applyOsTypeUI() {
     var modal = document.getElementById('create-vm-overlay');
-    var osType = document.getElementById('os-type').value;
-    var isWindows = osType === 'Windows';
-    var isLinux = osType === 'Linux';
+    var osType = selectedOsType();
+    var isWindows = osType === 'windows11';
+    var isLinux = osType === 'ubuntu2604lts';
     var selected = currentTemplates.find(function(t) { return t.name === document.getElementById('template-select').value; });
     if (selected && selected.osType !== osType) selectTemplate('', templateDefaultLabel());
     modal.querySelectorAll('.templates-supported').forEach(function(el) {
-        el.style.display = (isWindows || osType === 'macOS') ? '' : 'none';
+        el.style.display = (isWindows || osType === 'macos27') ? '' : 'none';
     });
     populateTemplates(currentTemplates);
+    updateDiskMinimum();
     var winOnly = modal.querySelectorAll('.win-only');
     var needsIso = modal.querySelectorAll('.needs-iso');
     var needsWindows = modal.querySelectorAll('.needs-windows');
@@ -122,8 +92,8 @@ function applyOsTypeUI() {
        guest on EITHER host (a Windows-on-Mac VM uses it too), hidden otherwise. */
     for (var w = 0; w < needsWindows.length; w++) needsWindows[w].style.display = isWindows ? '' : 'none';
     /* ISO picker shows for both Windows and Linux now. */
-    for (var j = 0; j < needsIso.length; j++) needsIso[j].style.display = (isWindows || isLinux || osType === 'macOS') ? '' : 'none';
-    document.getElementById('image-path').placeholder = osType === 'macOS' ? 'Latest macOS restore image (or select IPSW)...' : 'Path to ISO...';
+    for (var j = 0; j < needsIso.length; j++) needsIso[j].style.display = (isWindows || isLinux) ? '' : 'none';
+    document.getElementById('macos-image-source').style.display = osType === 'macos27' ? '' : 'none';
     /* Linux distribution dropdown is dormant — kept in the DOM but always
        hidden so the cloud-image code path can be revived without
        re-adding the markup. */
@@ -137,6 +107,7 @@ function applyOsTypeUI() {
     revalidateVmName();
     revalidateUsername();
     revalidatePassword();
+    updateMacCreateGpu();
     updateCreateButtons();
 }
 
@@ -148,18 +119,63 @@ window.onHostMessage = function(msg) {
     if (!msg || typeof msg !== 'object') return;
     switch (msg.type) {
         case 'fullState':     onFullState(msg); break;
-        case 'vmListChanged': updateVmList(msg.vms); renderVmTable(); updateHostInfo(msg.hostInfo); revalidateVmName(); break;
+        case 'vmListChanged': updateVmList(msg.vms); renderMachines(); updateHostInfo(msg.hostInfo); revalidateVmName(); break;
         case 'vmStateChanged': onVmStateChanged(msg); break;
         case 'snapListChanged': break;
         case 'log':           appendLog(msg.message); break;
+        case 'gridOverlay':
+            if (gridMode && hostBridge.isMac) {
+                gridOverlay = msg.right > msg.left ? msg : null;
+                scheduleLayout();
+            }
+            break;
+        case 'gridWindowState': {
+            scheduleLayout();
+            const button = document.getElementById('grid-fullscreen');
+            button.hidden = hostBridge.isMac && msg.fullscreen;
+            button.title = msg.fullscreen ? 'Exit fullscreen' : 'Enter fullscreen';
+            button.setAttribute('aria-label', button.title);
+            button.querySelector('use').setAttribute('href', msg.fullscreen ? '#i-shrink' : '#i-expand');
+            break;
+        }
+        case 'gridMonitors': showGridMonitors(msg.monitors); break;
+        case 'gridOpen':
+            if (msg.vmId && !gridMode) break;
+            if (msg.expandedVmId) expandedVm = msg.expandedVmId === 'all' ? null : msg.expandedVmId;
+            else if (msg.vmId !== expandedVm) expandedVm = null;
+            if (!gridMode) setGrid(true);
+            else {
+                lastLayout = '';
+                renderMachines();
+            }
+            break;
+        case 'gridConfigure':
+            if (gridMode) configureGrid(msg.settings);
+            break;
+        case 'gridClose': setGrid(false); break;
+        case 'gridClosed':    setGrid(false, false); break;
         case 'hostInfo':      updateHostInfo(msg); break;
         case 'browseResult':  onBrowseResult(msg.path); break;
         case 'diskDirectoryBrowseResult': onDiskDirectoryBrowseResult(msg.path); break;
         case 'diskSpace':     onDiskSpace(msg); break;
+        case 'vmEditResult':
+            if (pendingVmEdit && pendingVmEdit.requestId === msg.requestId) {
+                pendingVmEdit.resolve(msg.error || true);
+                pendingVmEdit = null;
+            } else if (msg.error) {
+                if (pendingConfirm) appendLog(msg.error);
+                else showModal('Error', msg.error, 'OK');
+            }
+            break;
         case 'confirmResult': if (pendingConfirm) pendingConfirm.resolve(msg.confirmed); break;
-        case 'adapters':      populateAdapters(msg.adapters, msg.defaultIndex); break;
+        case 'forceStopCheck': onForceStopCheck(msg); break;
+        case 'vmContextAction': invokeVmContextAction(msg.vmId, msg.menuAction); break;
+        case 'adapters':      populateAdapters(msg); break;
         case 'templates':     populateTemplates(msg.templates); break;
-        case 'alert':         showModal('Error', msg.message, 'OK'); break;
+        case 'alert':
+            if (pendingConfirm) appendLog(msg.message);
+            else showModal('Error', msg.message, 'OK');
+            break;
         case 'prereqRequired': onPrereqRequired(); break;
         case 'prereqReboot':   onPrereqReboot(); break;
         case 'prereqProgress': onPrereqProgress(msg); break;
@@ -180,10 +196,10 @@ if (hostBridge.isWebView2) {
 
 function onFullState(msg) {
     updateVmList(msg.vms || []);
-    renderVmTable();
+    renderMachines();
     revalidateVmName();
     if (msg.hostInfo) updateHostInfo(msg.hostInfo);
-    if (msg.adapters) populateAdapters(msg.adapters, msg.defaultAdapter);
+    if (msg.adapters) populateAdapters(msg);
     if (msg.templates) populateTemplates(msg.templates);
     if (!minSizeReported) {
         minSizeReported = true;
@@ -196,9 +212,9 @@ function onFullState(msg) {
 function alignRamMb(mb) { return mb - (mb % 2); }
 
 function applySmartDefaults(info) {
-    var ram = Math.min(Math.floor(info.hostRamMb / 2), 16384);
+    var ram = Math.min(Math.floor(info.hostRamMb / 2), 12288);
     var cores = Math.min(Math.floor(info.hostCores / 2), 8);
-    if (ram < 512) ram = 512;
+    if (ram < 4096) ram = 4096;
     if (cores < 1) cores = 1;
     document.getElementById('ram-size').value = alignRamMb(ram);
     document.getElementById('cpu-cores').value = cores;
@@ -209,19 +225,136 @@ function onVmStateChanged(msg) {
     if (index >= 0) {
         Object.assign(vms[index], msg);
     }
-    renderVmTable();
+    renderMachines();
     if (msg.hostInfo) updateHostInfo(msg.hostInfo);
 }
 
 /* ---- Host info ---- */
 
+function renderMcpGuide() {
+    var client = document.getElementById('mcp-client').value;
+    var url = document.getElementById('mcp-url').value;
+    var path = document.getElementById('mcp-file').value;
+    var steps = document.getElementById('mcp-steps');
+    var shell = hostBridge.isMac ? 'Terminal' : 'PowerShell';
+    var terminal = client === 'codex' || client === 'claude' || client === 'copilot';
+    steps.replaceChildren();
+    document.getElementById('mcp-copy-status').textContent = '';
+
+    function step(text, snippet, label = 'command') {
+        var item = document.createElement('li');
+        item.textContent = text;
+        if (snippet) {
+            var line = document.createElement('div');
+            line.className = 'mcp-field';
+            var field = document.createElement('textarea');
+            field.readOnly = true;
+            field.tabIndex = 0;
+            field.id = 'mcp-step-' + steps.children.length;
+            field.value = snippet;
+            field.rows = Math.min(8, snippet.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / 52)), 0));
+            field.setAttribute('aria-label', label);
+            field.onclick = () => field.select();
+            var button = document.createElement('button');
+            button.textContent = 'Copy ' + label;
+            button.onclick = () => copyMcpField(field.id, button);
+            line.append(field, button);
+            item.appendChild(line);
+        }
+        steps.appendChild(item);
+    }
+
+    if (client === 'desktop') {
+        step('In ChatGPT desktop, go to Settings → MCP servers → Add server. Choose Streamable HTTP, name the server appsandbox and paste the URL above.');
+        step('Add an HTTP header named Authorization. Enter Bearer followed by a space and the token value from the connection file below. If your app lacks custom headers, use the Codex CLI guide instead.');
+        step('Save and select Restart. Type /mcp in the composer to check the connection. ChatGPT web cannot connect directly to this local address.');
+    } else if (client === 'codex') {
+        step('In ' + shell + ', register the server once for your Codex user account.',
+            'codex mcp add appsandbox --url ' + url + ' --bearer-token-env-var APPSANDBOX_TOKEN');
+    } else if (client === 'claude') {
+        step('In ' + shell + ', open your project folder and run this once. Keep the single quotes so Claude Code reads the token when it starts.',
+            'claude mcp add --transport http appsandbox ' + url + " --header 'Authorization: Bearer ${APPSANDBOX_TOKEN}'");
+    } else if (client === 'copilot') {
+        step('Open ~/.copilot/mcp-config.json in VS Code, or create it in your home folder. If you set COPILOT_HOME, use that folder instead. Merge the appsandbox entry into any existing mcpServers section.',
+            JSON.stringify({mcpServers: {appsandbox: {
+                type: 'http', url, headers: {Authorization: 'Bearer ${APPSANDBOX_TOKEN}'}, tools: ['*']
+            }}}, null, 2), 'config');
+    } else {
+        step('Add an MCP server called appsandbox. Choose Streamable HTTP and paste the server URL above.');
+        step('Open the connection file below. Set the Authorization header to Bearer followed by a space and the token value without quotes.');
+        step('Save the server and enable its tools in a new chat. Cloud connectors, including ChatGPT web and Claude remote connectors, cannot reach this local address directly.');
+    }
+
+    if (terminal) {
+        var launch = client === 'codex' ? 'codex' : client === 'claude' ? 'claude' : 'code .';
+        var command = hostBridge.isMac
+            ? 'APPSANDBOX_TOKEN="$(/usr/bin/plutil -extract token raw -o - \'' + path.replaceAll("'", "'\\''") + '\')" ' + launch
+            : "$env:APPSANDBOX_TOKEN = (Get-Content -Raw -LiteralPath '" + path.replaceAll("'", "''") + "' | ConvertFrom-Json).token\n" + launch;
+        step((client === 'copilot' ? 'Quit VS Code completely. In ' + shell + ', open your project folder and run this' : 'Run this in ' + shell) +
+            ' to load the current token and launch the client.', command);
+        step(client === 'copilot' ? 'Open a local Copilot session. Run Chat: Open Customizations and enable appsandbox under MCP Servers.'
+            : 'Type /mcp in the client and check that appsandbox is connected.');
+    }
+    document.getElementById('mcp-renew').textContent = 'App Sandbox generates a new token each time it starts. ' +
+        (terminal ? 'Rerun the launch command to refresh it.' : 'Update the header after each restart.') +
+        ' If the port changes, update the server URL too.';
+    steps.closest('.modal-form-body').scrollTop = 0;
+}
+
+function openMcpDetails() {
+    var overlay = document.getElementById('mcp-overlay');
+    overlay.classList.add('active');
+    renderMcpGuide();
+    document.getElementById('mcp-client').focus();
+}
+
+function closeMcpDetails() {
+    document.getElementById('mcp-overlay').classList.remove('active');
+    document.getElementById('mcp-status').focus();
+}
+
+async function copyMcpField(id, button) {
+    var field = document.getElementById(id);
+    var result = document.getElementById('mcp-copy-status');
+    result.textContent = '';
+    try {
+        await navigator.clipboard.writeText(field.value);
+        if (button.closest('.active')) result.textContent = 'Copied to clipboard';
+    } catch {
+        if (!button.closest('.active')) return;
+        field.focus();
+        field.select();
+        result.textContent = hostBridge.isMac ? 'Press ⌘C to copy' : 'Press Ctrl+C to copy';
+    }
+}
+
 function updateHostInfo(info) {
     if (!info) return;
+    if (typeof info.mcpOnline === 'boolean') {
+        var mcp = document.getElementById('mcp-status');
+        var url = info.mcpOnline ? info.mcpEndpoint || '' : '';
+        var address = document.getElementById('mcp-url');
+        if (mcp.hidden || address.value !== url) {
+            mcp.querySelector('.mcp-label').textContent = url ? 'MCP online' : 'MCP offline';
+            mcp.querySelector('.mcp-address').textContent = url ? new URL(url).host : '';
+            mcp.classList.toggle('online', !!url);
+            mcp.disabled = !url;
+            mcp.title = url ? 'Connection details for ' + url : 'The local MCP server is unavailable';
+            mcp.hidden = false;
+            address.value = url;
+            document.getElementById('mcp-file').value = info.mcpDiscoveryPath || '';
+            if (document.getElementById('mcp-overlay').classList.contains('active')) {
+                if (url) renderMcpGuide();
+                else closeMcpDetails();
+            }
+        }
+    }
     var previousDefault = lastHostInfo && lastHostInfo.defaultDiskDirectory;
-    if (!hostBridge.isMac && Array.isArray(info.gpus) &&
+    if (Array.isArray(info.gpus) &&
         JSON.stringify(info.gpus) !== JSON.stringify(lastHostInfo && lastHostInfo.gpus))
         populateGpus(info.gpus);
     lastHostInfo = info;
+    updateMacCreateGpu();
     var diskDirectory = document.getElementById('disk-directory');
     if (diskDirectoryBeforeEdit === null && info.defaultDiskDirectory &&
         (!diskDirectory.value || diskDirectory.value === previousDefault))
@@ -284,6 +417,68 @@ function populateGpus(gpus) {
     document.getElementById(id).addEventListener('change', function() { updateGpuTitle(this); });
 });
 
+function setMetalMemoryVisibility(prefix, visible) {
+    var choice = lastHostInfo && (lastHostInfo.gpus || []).find(function(gpu) { return gpu.id === metalGpuId; });
+    document.getElementById(prefix + 'gpu-memory-row').style.display = visible ? '' : 'none';
+    document.getElementById(prefix + 'gpu-memory-label').style.display = visible ? '' : 'none';
+    var input = document.getElementById(prefix + 'gpu-memory-size');
+    input.disabled = !visible;
+    if (choice) {
+        input.min = choice.minMemoryMb;
+        input.max = choice.maxMemoryMb;
+        input.placeholder = String(choice.defaultMemoryMb);
+        if (visible && input.value === '') input.value = choice.defaultMemoryMb;
+        var defaultGb = choice.defaultMemoryMb / 1024;
+        var minimumGb = choice.minMemoryMb / 1024;
+        document.getElementById(prefix + 'gpu-memory-hint').textContent = defaultGb === minimumGb
+            ? 'Default and minimum: ' + defaultGb + ' GB'
+            : 'Default: ' + defaultGb + ' GB | Minimum: ' + minimumGb + ' GB';
+    } else {
+        input.removeAttribute('max');
+        input.removeAttribute('placeholder');
+        document.getElementById(prefix + 'gpu-memory-hint').textContent = '';
+    }
+}
+
+function updateMacCreateGpu() {
+    if (!hostBridge.isMac) return;
+    var osType = selectedOsType();
+    var isWindows = osType === 'windows11';
+    var isLinux = osType === 'ubuntu2604lts';
+    var select = document.getElementById('gpu-mode');
+    document.getElementById('template-gpu-hint').hidden = !isWindows || !!document.getElementById('template-select').value;
+    select.options[0].hidden = isWindows;
+    select.options[0].disabled = isWindows;
+    select.options[1].textContent = isWindows ? 'Software (WARP)' : isLinux ? 'Software' : 'Default GPU';
+    var metal = select.querySelector('option[value="gpu:' + metalGpuId + '"]');
+    if (metal) metal.disabled = metal.hidden = !(isWindows || isLinux);
+    if (createGpuAutomatic) {
+        const gpu = lastHostInfo?.gpus?.find(choice => choice.defaultFor?.includes(osType));
+        select.value = gpu ? 'gpu:' + gpu.id : '1';
+    } else if ((isWindows && select.value === '0') || (metal && metal.disabled && select.value === metal.value)) {
+        select.value = '1';
+    }
+    updateGpuTitle(select);
+    setMetalMemoryVisibility('', selectedGpu('gpu-mode').gpuId === metalGpuId);
+}
+
+function metalMemoryValue(prefix) {
+    var input = document.getElementById(prefix + 'gpu-memory-size');
+    return input.valueAsNumber;
+}
+
+function metalMemoryError(prefix) {
+    var input = document.getElementById(prefix + 'gpu-memory-size');
+    if (input.validity.rangeUnderflow)
+        return 'Dedicated GPU memory must be at least ' + (Number(input.min) / 1024) + ' GB.';
+    return input.value && input.validity.valid ? null : 'Choose a whole number of MiB within the supported limit.';
+}
+
+document.getElementById('gpu-mode').addEventListener('change', function() {
+    createGpuAutomatic = false;
+    updateMacCreateGpu();
+});
+
 function selectedDiskDirectory() {
     return document.getElementById('disk-directory').value.trim() ||
         (lastHostInfo && lastHostInfo.defaultDiskDirectory) || '';
@@ -331,23 +526,32 @@ function onDiskSpace(msg) {
 
 /* ---- Adapters ---- */
 
-var currentAdapters = [];
-
-function populateAdapters(adapters, defaultIdx) {
+function populateAdapters(msg) {
     var sel = document.getElementById('net-adapter');
-    sel.innerHTML = '<option value="">(Auto)</option>';
-    currentAdapters = adapters || [];
-    if (adapters) {
-        adapters.forEach(function(a) {
-            var opt = document.createElement('option');
-            opt.value = a;
-            opt.textContent = a;
-            sel.appendChild(opt);
-        });
-    }
-    if (typeof defaultIdx === 'number' && defaultIdx >= 0 && defaultIdx < sel.options.length) {
-        sel.selectedIndex = defaultIdx;
-    }
+    var selected = sel.value;
+    var hadOptions = sel.options.length > 0;
+    var options = [new Option('(Auto)', '')];
+    (msg.adapters || []).forEach(function(name) {
+        options.push(new Option(name, name));
+    });
+    var defaultIndex = options[msg.defaultAdapter] ? msg.defaultAdapter : 0;
+    (msg.externalSwitches || []).forEach(function(sw) {
+        options.push(new Option(sw.name, sw.netAdapter));
+    });
+    sel.replaceChildren(...options);
+    sel.selectedIndex = defaultIndex;
+    if (hadOptions && options.some(function(opt) { return opt.value === selected; })) sel.value = selected;
+    if (editVmState) setEditAdapter(editVmState.netAdapter);
+}
+
+function setEditAdapter(target) {
+    var sel = document.getElementById('edit-net-adapter');
+    var options = Array.from(document.getElementById('net-adapter').options, function(opt) {
+        return opt.cloneNode(true);
+    });
+    sel.replaceChildren(...options);
+    sel.value = target || '';
+    if (sel.selectedIndex < 0) sel.value = '';
 }
 
 /* ---- Templates ---- */
@@ -356,7 +560,7 @@ var currentTemplates = [];
 var selectedTemplateId = null;
 
 function templatesForSelectedOS() {
-    var osType = document.getElementById('os-type').value;
+    var osType = selectedOsType();
     return currentTemplates.filter(function(t) { return t.osType === osType; });
 }
 
@@ -373,7 +577,7 @@ function populateTemplates(templates) {
     list.innerHTML = '';
 
     /* Default (None) item — always shows "None" inside the list */
-    var noneItem = document.createElement('div');
+    var noneItem = document.createElement('button');
     noneItem.className = 'template-dropdown-item';
     noneItem.innerHTML = '<span class="tpl-name">(None)</span>';
     noneItem.addEventListener('click', function() { selectTemplate('', templateDefaultLabel()); });
@@ -383,15 +587,16 @@ function populateTemplates(templates) {
         var item = document.createElement('div');
         item.className = 'template-dropdown-item';
 
-        var nameSpan = document.createElement('span');
+        var nameSpan = document.createElement('button');
         nameSpan.className = 'tpl-name';
-        nameSpan.textContent = t.name + ' [' + t.osType + ']';
+        nameSpan.textContent = t.name + ' [' + (t.osName || t.osType) + ']';
         item.appendChild(nameSpan);
 
-        var delBtn = document.createElement('span');
+        var delBtn = document.createElement('button');
         delBtn.className = 'tpl-delete';
-        delBtn.textContent = '\uD83D\uDDD1\uFE0F';
+        delBtn.appendChild(vmIcon('delete'));
         delBtn.title = 'Delete template';
+        delBtn.setAttribute('aria-label', 'Delete template ' + t.name);
         delBtn.addEventListener('click', function(e) {
             e.stopPropagation();
             closeTemplateDropdown();
@@ -400,7 +605,7 @@ function populateTemplates(templates) {
         item.appendChild(delBtn);
 
         item.addEventListener('click', function() {
-            selectTemplate(t.name, t.name + ' [' + t.osType + ']');
+            selectTemplate(t.name, t.name + ' [' + (t.osName || t.osType) + ']');
         });
         list.appendChild(item);
     });
@@ -427,19 +632,28 @@ function selectTemplate(value, label) {
     }
     var template = currentTemplates.find(function(t) { return t.name === value; });
     selectedTemplateId = template ? template.id || null : null;
-    var disk = document.getElementById('hdd-size');
-    if (template && template.hddGb) {
-        disk.value = Math.max(Number(disk.value), template.hddGb);
-    }
+    updateDiskMinimum();
+    updateMacCreateGpu();
     updateCreateButtons();
+}
+
+function updateDiskMinimum() {
+    var minimum = selectedOsType() === 'ubuntu2604lts' ? 40 : 64;
+    var template = currentTemplates.find(function(t) { return t.id === selectedTemplateId; });
+    if (template && template.hddGb) minimum = Math.max(minimum, template.hddGb);
+    var disk = document.getElementById('hdd-size');
+    if (Number(disk.value) === Number(disk.min)) disk.value = minimum;
+    disk.min = minimum;
+    if (template) disk.value = Math.max(Number(disk.value), minimum);
 }
 
 function closeTemplateDropdown() {
     document.getElementById('template-dropdown').classList.remove('open');
+    document.getElementById('template-dropdown-selected').setAttribute('aria-expanded', 'false');
 }
 
 document.getElementById('template-dropdown-selected').addEventListener('click', function() {
-    document.getElementById('template-dropdown').classList.toggle('open');
+    this.setAttribute('aria-expanded', String(document.getElementById('template-dropdown').classList.toggle('open')));
 });
 
 /* Close dropdown when clicking outside */
@@ -539,9 +753,18 @@ document.getElementById('disk-location-overlay').addEventListener('click', funct
 
 /* ---- Create buttons state ---- */
 
+function createGpu(isTemplate) {
+    if (isTemplate && hostBridge.isMac && selectedOsType() === 'windows11') return {gpuMode: 1, gpuId: ''};
+    return selectedGpu('gpu-mode');
+}
+
 function createValidationError(isTemplate) {
-    var osType = document.getElementById('os-type').value;
-    if (isTemplate && osType !== 'Windows' && osType !== 'macOS')
+    var osType = selectedOsType();
+    if (hostBridge.isMac && createGpu(isTemplate).gpuId === metalGpuId) {
+        var memoryError = metalMemoryError('');
+        if (memoryError) return memoryError;
+    }
+    if (isTemplate && osType !== 'windows11' && osType !== 'macos27')
         return 'Templates require a Windows or macOS guest.';
     if (isTemplate && document.getElementById('template-select').value)
         return 'Select an OS image to build a new template.';
@@ -554,8 +777,8 @@ function createValidationError(isTemplate) {
         return 'Passwords do not match.';
 
     var numericFields = [
-        ['hdd-size', 'Disk size must be a whole number of at least 1 GB.'],
-        ['ram-size', 'RAM must be an even number of at least 512 MB.'],
+        ['hdd-size', 'Disk size must be a whole number of at least ' + document.getElementById('hdd-size').min + ' GB.'],
+        ['ram-size', 'RAM must be an even number of at least 4096 MB.'],
         ['cpu-cores', 'CPU cores must be a whole number of at least 1.']
     ];
     for (var i = 0; i < numericFields.length; i++) {
@@ -569,9 +792,9 @@ function createValidationError(isTemplate) {
     if (diskSpacePending && !diskKnown) return 'Checking disk folder...';
 
     var hasImage = document.getElementById('image-path').value.trim() !== '';
-    var hasTemplate = (osType === 'Windows' || osType === 'macOS') &&
+    var hasTemplate = (osType === 'windows11' || osType === 'macos27') &&
         document.getElementById('template-select').value !== '';
-    if (osType !== 'macOS' && !hasImage && (isTemplate || !hasTemplate))
+    if (osType !== 'macos27' && !hasImage && (isTemplate || !hasTemplate))
         return 'Select an OS image or an available template.';
     return null;
 }
@@ -648,23 +871,28 @@ function hidePassword() {
     document.getElementById('admin-confirm').type = 'password';
 }
 
-function onNetModeChange() {
-    /* Adapter dropdown only relevant for External */
-    var mode = parseInt(document.getElementById('net-mode').value);
+function updateNetworkSelector(prefix) {
+    var mode = Number(document.getElementById(prefix + 'net-mode').value);
     var show = (!hostBridge.isMac && mode === 2) ? '' : 'none';
-    document.getElementById('net-adapter').style.display = show;
-    document.getElementById('net-adapter-label').style.display = show;
+    document.getElementById(prefix + 'net-adapter').style.display = show;
+    var label = document.getElementById(prefix + 'net-adapter-label');
+    if (label) label.style.display = show;
+    return show === '';
+}
+
+function onNetModeChange(prefix = '') {
+    if (updateNetworkSelector(prefix)) sendCmd('getAdapters');
 }
 onNetModeChange();
 
 /* ---- Create VM ---- */
 
-function gatherConfig() {
-    var osType = document.getElementById('os-type').value;
-    var gpu = selectedGpu('gpu-mode');
+function gatherConfig(isTemplate) {
+    var osType = selectedOsType();
+    var gpu = createGpu(isTemplate);
     /* Same ISO-picker path for Windows and Linux. The cloud-image
        Linux-version dropdown is dormant (see applyOsTypeUI). */
-    var imagePath = document.getElementById('image-path').value.trim();
+    var imagePath = osType === 'macos27' ? undefined : document.getElementById('image-path').value.trim();
     return {
         name:        document.getElementById('vm-name').value.trim(),
         osType:      osType,
@@ -679,6 +907,7 @@ function gatherConfig() {
         cpuCores:    document.getElementById('cpu-cores').valueAsNumber,
         gpuMode:     gpu.gpuMode,
         gpuId:       gpu.gpuId,
+        gpuMemoryMb: hostBridge.isMac && gpu.gpuId === metalGpuId ? metalMemoryValue('') : undefined,
         networkMode: hostBridge.isMac ? 1 : parseInt(document.getElementById('net-mode').value),
         netAdapter:  hostBridge.isMac ? '' : document.getElementById('net-adapter').value,
         adminUser:   document.getElementById('admin-user').value.trim(),
@@ -705,18 +934,14 @@ function clearCreateForm() {
     updateCreateButtons();
 }
 
-/* VM name / hostname validation. Per-guest-OS rules, keyed off the
-   selected OS Type (on a macOS host the dropdown is locked to 'macOS',
-   so osType is an accurate guest discriminator on all hosts). */
 function validateVmName(name) {
     if (!name) return 'VM name is required.';
-    var osSelect = document.getElementById('os-type');
-    var osType = osSelect ? osSelect.value : 'Windows';
-    if (osType === 'macOS') {
+    var osType = selectedOsType();
+    if (osType === 'macos27') {
         if (name.length > 63) return 'VM name cannot exceed 63 characters (macOS LocalHostName limit).';
-    } else if (osType === 'Linux') {
-        if (name.length > 63) return 'VM name cannot exceed 63 characters (Linux hostname limit).';
-        if (/[A-Z]/.test(name)) return 'Linux hostname must be lowercase.';
+    } else if (osType === 'ubuntu2604lts') {
+        if (name.length > 63) return 'VM name cannot exceed 63 characters (Ubuntu hostname limit).';
+        if (/[A-Z]/.test(name)) return 'Ubuntu hostname must be lowercase.';
     } else { /* Windows */
         if (name.length > 15) return 'VM name cannot exceed 15 characters (NetBIOS limit).';
     }
@@ -747,14 +972,13 @@ function validateUsername(name, isTemplate) {
     } catch (e) {
         return 'Username contains invalid Unicode.';
     }
-    var osSelect = document.getElementById('os-type');
-    var osType = osSelect ? osSelect.value : 'Windows';
-    if (osType === 'Linux') {
+    var osType = selectedOsType();
+    if (osType === 'ubuntu2604lts') {
         /* Ubuntu 26.04's installer grammar and reserved-usernames list.
            https://github.com/canonical/subiquity/tree/26.04 */
-        if (name.length > 32) return 'Username cannot exceed 32 characters (Linux limit).';
+        if (name.length > 32) return 'Username cannot exceed 32 characters (Ubuntu limit).';
         if (!/^[a-z_][a-z0-9_-]*$/.test(name))
-            return 'Linux username: lowercase letters, digits, _ and - only; start with a letter or _.';
+            return 'Ubuntu username: lowercase letters, digits, _ and - only; start with a letter or _.';
         var linuxReserved = (
             'root daemon bin sys sync games man lp mail news uucp proxy www-data backup list irc gnats nobody ' +
             'adm tty disk kmem dialout fax voice cdrom floppy tape sudo audio dip operator src shadow utmp video ' +
@@ -768,7 +992,7 @@ function validateUsername(name, isTemplate) {
         if (linuxReserved.indexOf(name) >= 0) return 'Username is a reserved name.';
         return null;
     }
-    if (osType === 'macOS') {
+    if (osType === 'macos27') {
         if (bytes > 63) return 'Username is too long (max 63 UTF-8 bytes in AppSandbox).';
         if (/\s/.test(name)) return 'Username cannot contain spaces (macOS short account name).';
         if (/[\x00-\x1f\x7f\ufffe\uffff/\\:]/.test(name)) return 'Username contains invalid characters.';
@@ -800,13 +1024,12 @@ function validatePassword(pass) {
     } catch (e) {
         return 'Password contains invalid Unicode.';
     }
-    var osSelect = document.getElementById('os-type');
-    var osType = osSelect ? osSelect.value : 'Windows';
-    if (osType === 'Linux') {
+    var osType = selectedOsType();
+    if (osType === 'ubuntu2604lts') {
         if (Array.from(pass).length < 6)
             return 'Password must be at least 6 characters (Ubuntu minimum).';
         if (bytes > 255) return 'Password is too long (max 255 bytes).';
-    } else if (osType === 'macOS') {
+    } else if (osType === 'macos27') {
         if (Array.from(pass).length < 4)
             return 'Password must be at least 4 characters (macOS minimum).';
         if (bytes > 127) return 'Password is too long (max 127 UTF-8 bytes in AppSandbox).';
@@ -820,6 +1043,7 @@ function onCreateVm() {
     var error = createValidationError(false);
     if (error) { sendCmd('log', { message: error }); updateCreateButtons(); return; }
     var cfg = gatherConfig();
+    if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
     clearCreateForm();
     closeCreateModal();
@@ -828,8 +1052,9 @@ function onCreateVm() {
 function onCreateTemplate() {
     var error = createValidationError(true);
     if (error) { sendCmd('log', { message: error }); updateCreateButtons(); return; }
-    var cfg = gatherConfig();
+    var cfg = gatherConfig(true);
     cfg.isTemplate = true;
+    if (gridMode) expandedVm = null;
     sendCmd('createVm', cfg);
     clearCreateForm();
     closeCreateModal();
@@ -846,7 +1071,9 @@ function openCreateModal() {
     revalidateDiskDirectory();
     selectTemplate('', templateDefaultLabel());
     document.getElementById('hdd-size').value = 64;
+    createGpuAutomatic = true;
     setGpuSelection('gpu-mode', { gpuMode: 1 });
+    document.getElementById('gpu-memory-size').value = '';
     document.getElementById('net-mode').value = '1';
     document.getElementById('admin-user').value = 'user';
     document.getElementById('admin-pass').value = 'test123';
@@ -857,7 +1084,7 @@ function openCreateModal() {
     onSshToggle();   /* re-grey "Deploy SSH key" to match the cleared SSH checkbox */
     /* Reset OS type to Windows on each open. Valid on both hosts (a Mac host
        supports Windows via QEMU); the user can switch to macOS on a Mac. */
-    document.getElementById('os-type').value = 'Windows';
+    document.querySelector('#os-type input[value="windows11"]').checked = true;
 
     /* Smart defaults (RAM/cores) from latest host info */
     if (lastHostInfo) applySmartDefaults(lastHostInfo);
@@ -870,15 +1097,19 @@ function openCreateModal() {
     onNetModeChange();
     applyOsTypeUI();   /* fires updateCreateButtons + revalidateVmName */
 
-    document.getElementById('create-vm-overlay').classList.add('active');
+    var overlay = document.getElementById('create-vm-overlay');
+    overlay.classList.add('active');
+    overlay.querySelector('.modal-form-body').scrollTop = 0;
     setTimeout(function() {
-        if (diskDirectoryBeforeEdit === null) document.getElementById('vm-name').focus();
+        if (diskDirectoryBeforeEdit === null) document.getElementById('vm-name').focus({preventScroll: true});
     }, 0);
 }
 
 function closeCreateModal() {
     closeDiskLocationModal(false);
+    hidePassword();
     document.getElementById('create-vm-overlay').classList.remove('active');
+    document.getElementById('btn-new-sandbox').focus();
     clearTimeout(diskSpaceTimer);
     diskSpaceTimer = null;
     diskSpacePending = false;
@@ -901,7 +1132,7 @@ document.getElementById('create-vm-overlay').addEventListener('click', function(
 function trapModalFocus(event, overlay) {
     if (event.key !== 'Tab') return;
     var controls = Array.from(overlay.querySelectorAll('button, input, select, [tabindex]')).filter(function(el) {
-        return !el.disabled && el.tabIndex >= 0 && el.getClientRects().length;
+        return !el.disabled && (el.type !== 'radio' || el.checked) && el.tabIndex >= 0 && el.getClientRects().length;
     });
     if (!controls.length) return;
     var first = controls[0], last = controls[controls.length - 1];
@@ -917,6 +1148,7 @@ document.addEventListener('keydown', function(e) {
     var confirmOverlay = document.getElementById('modal-overlay');
     if (confirmOverlay.classList.contains('active')) {
         if (e.key === 'Escape') { e.preventDefault(); modalResolve(false); }
+        else if (e.key === 'Tab' && pendingConfirm && pendingConfirm.working) e.preventDefault();
         else trapModalFocus(e, confirmOverlay);
         return;
     }
@@ -950,16 +1182,43 @@ document.addEventListener('keydown', function(e) {
         else trapModalFocus(e, snapshotOverlay);
         return;
     }
-    if (e.key !== 'Escape') return;
-    if (document.getElementById('create-vm-overlay').classList.contains('active')) {
-        closeCreateModal();
+    var mcpOverlay = document.getElementById('mcp-overlay');
+    if (mcpOverlay.classList.contains('active')) {
+        if (e.key === 'Escape') closeMcpDetails();
+        else trapModalFocus(e, mcpOverlay);
+        return;
+    }
+    if (logOverlay.classList.contains('active')) {
+        if (e.key === 'Escape') closeLog();
+        else trapModalFocus(e, logOverlay);
+        return;
+    }
+    var createOverlay = document.getElementById('create-vm-overlay');
+    if (createOverlay.classList.contains('active')) {
+        if (e.key === 'Escape') {
+            if (document.getElementById('template-dropdown').classList.contains('open')) closeTemplateDropdown();
+            else closeCreateModal();
+        } else trapModalFocus(e, createOverlay);
+    } else if (gridPicker.classList.contains('dropdown')) {
+        if (e.key === 'Escape') closeGridPicker();
+        else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            const choices = Array.from(gridChoices.querySelectorAll('input'));
+            const index = choices.indexOf(document.activeElement);
+            const next = e.key === 'ArrowDown' ? index + 1 : (index <= 0 ? choices.length - 1 : index - 1);
+            choices[next % choices.length]?.focus();
+        } else if (e.key === 'Enter' && gridChoices.contains(e.target)) {
+            e.preventDefault();
+            if (!gridSubmit.disabled) gridSubmit.click();
+            else e.target.click();
+        } else trapModalFocus(e, gridPicker);
+    } else if (gridMode && e.key === 'Escape') {
+        if (swapSource || gridDrag) { clearSwap(); e.preventDefault(); }
+        else if (expandedVm) { expandedVm = null; renderMachines(); }
+        else setGrid(false);
     }
 });
 
-/* ---- VM Table ---- */
-
-/* Update the status <td> in place. Preserves the spinner element across
-   updates so its CSS animation doesn't restart on every staging-file tick. */
 function updateStatusCell(td, vm) {
     var needsSpinner = false;
     var label = '';
@@ -971,7 +1230,8 @@ function updateStatusCell(td, vm) {
         className = 'status-building';
     } else if (vm.buildingVhdx) {
         needsSpinner = true;
-        label = vm.vhdxStaging ? 'Staging files... ' : 'Building Disk (' + (vm.vhdxProgress || 0) + '%) ';
+        label = vm.vhdxStaging ? 'Staging files…' :
+            (vm.isTemplate ? 'Building Template' : 'Building Disk') + ' (' + (vm.vhdxProgress || 0) + '%)';
         className = 'status-building';
     } else if (vm.running && vm.shuttingDown) {
         className = 'status-shutting-down';
@@ -983,12 +1243,17 @@ function updateStatusCell(td, vm) {
     } else if (vm.running && !vm.installComplete && !vm.isTemplate) {
         needsSpinner = true;
         var defaultLabel;
-        if (vm.osType === 'macOS')      defaultLabel = 'Installing macOS ';
-        else if (vm.osType === 'Linux') defaultLabel = 'Installing Linux ';
-        else                            defaultLabel = 'Installing Windows ';
+        if (vm.osType === 'macos27')      defaultLabel = 'Installing macOS 27 ';
+        else if (vm.osType === 'ubuntu2604lts') defaultLabel = 'Installing Ubuntu 26.04 LTS ';
+        else                            defaultLabel = 'Installing Windows 11 ';
         label = (vm.installStatus && vm.installStatus.length > 0)
             ? (vm.installStatus + ' ')
             : defaultLabel;
+        className = 'status-building';
+    } else if (gridMode && vm.running && !vm.displayOpen) {
+        needsSpinner = true;
+        label = !vm.agentOnline ? 'Booting ' + (vm.osName || 'guest') :
+            !vm.displayReady && vm.osType !== 'macos27' ? 'Initializing display' : 'Connecting display';
         className = 'status-building';
     } else if (vm.running) {
         className = 'status-running';
@@ -998,231 +1263,871 @@ function updateStatusCell(td, vm) {
         label = 'Stopped';
     }
 
-    td.className = className;
-
-    var existingSpinner = td.querySelector('.spinner');
-
-    if (needsSpinner) {
-        /* Drop any existing children except the spinner, then insert the new text
-           before it. The spinner stays in the document the whole time, so its
-           CSS animation clock isn't reset. */
-        if (existingSpinner) {
-            var child = td.firstChild;
-            while (child) {
-                var next = child.nextSibling;
-                if (child !== existingSpinner) td.removeChild(child);
-                child = next;
-            }
-            td.insertBefore(document.createTextNode(label), existingSpinner);
-        } else {
-            td.textContent = '';
-            td.appendChild(document.createTextNode(label));
-            var spin = document.createElement('span');
-            spin.className = 'spinner';
-            td.appendChild(spin);
-        }
-    } else {
-        /* No spinner needed — wipe and set plain text. Any existing spinner is
-           removed along with the old text. */
-        td.textContent = label;
-    }
-}
-
-/* Build the list of <td> cells for a row. The status cell is passed in and
-   updated in place (rather than recreated) so the spinner animation survives. */
-function buildRowCells(vm, i, statusTd) {
-    updateStatusCell(statusTd, vm);
-
-    var agentTd = document.createElement('td');
-    var agentOff = !vm.running || vm.isTemplate;
-    var dotClass = 'agent-dot' + (vm.agentOnline ? ' online' : '') + (agentOff ? ' disabled' : '');
-    agentTd.innerHTML = '<span class="' + dotClass + '"></span>';
-    agentTd.title = vm.isTemplate
-        ? 'Templates do not run the in-VM agent'
-        : (!vm.running
-            ? 'VM is not running'
-            : (vm.agentOnline
-                ? 'In-VM agent is connected — host can manage the guest'
-                : 'In-VM agent is not connected'));
-
-    var bld = vm.buildingVhdx || vm.starting;
-
-    var sshActive = vm.sshEnabled && (vm.sshState === 2 || vm.sshState === 4) && vm.running && !bld;
-    var sshCell = makeIconCell('ssh', '>_', sshActive, function() { sendCmd('sshConnect', {vmId: vm.id}); }, !vm.sshEnabled ? 'hidden' : '');
-    if (vm.sshEnabled) {
-        var sshBtn = sshCell.querySelector('.icon-btn');
-        if (vm.sshState === 1) sshBtn.title = 'Installing OpenSSH in the guest...';
-        else if (vm.sshState === 4) sshBtn.title = 'Open an SSH terminal (localhost:' + vm.sshPort + '; AppSandbox key deployed — key auth works)';
-        else if (vm.sshState === 2) sshBtn.title = 'Open an SSH terminal to the VM (localhost:' + vm.sshPort + ', tunneled over HvSocket)';
-        else if (vm.sshState === 3) sshBtn.title = 'SSH install failed';
-        else sshBtn.title = 'SSH: waiting for the in-VM agent to come online';
-    }
-
-    var cells = [
-        makeCell(vm.name),
-        makeCell(vm.osType),
-        statusTd,
-        agentTd,
-        makeCell(vm.cpuCores, 'Number of virtual CPU cores assigned to this VM'),
-        makeCell(vm.ramMb + ' MB', 'Memory allocated to this VM, in megabytes'),
-        makeCell(vm.hddGb + ' GB', 'Virtual disk size, in gigabytes'),
-        makeCell(vm.gpuName || (vm.gpuMode === 1 ? 'Default GPU' : 'None'),
-            hostBridge.isMac && vm.osType === 'Windows'
-                ? 'Windows software rendering (WARP) on the CPU'
-                : 'GPU passed through to the VM via GPU-PV, or None'),
-        makeCell(netNames[vm.networkMode] || 'None',
-            hostBridge.isMac ? 'NAT (shared networking)'
-                : 'Networking mode: NAT (shared), External (bridged), Internal (host-only), or None'),
-    ];
-    if (!hostBridge.isMac) cells.push(makeSnapCell(vm, i));
-    cells.push(
-        makeIconCell('start', '\u25B6\uFE0F', !vm.running && !bld, function() { onStartVm(vmIndexById(vm.id)); }, '', 'Start the VM (boots from the selected snapshot/branch)'),
-        makeIconCell('connect-idd', '\uD83D\uDCFA', vm.running && !bld, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, '', 'Open the VM display window (IDD virtual monitor)'),
-        sshCell,
-        makeIconCell('shutdown', '\u23FB', vm.running && !bld, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, '', 'Request a graceful shutdown from the guest OS'),
-        makeIconCell('stop', '\u2715\uFE0F', vm.running && !bld, function() { onStopVm(vmIndexById(vm.id)); }, '', 'Force power off the VM immediately (may lose unsaved guest data)'),
-        makeIconCell('delete', '\uD83D\uDDD1\uFE0F', !bld, function() { onDeleteVm(vmIndexById(vm.id)); }, vm.running ? 'running' : '', 'Delete this VM and its virtual disks'),
-        makeIconCell('edit', '\u270F\uFE0F', !vm.running && !bld, function() { openEditVmModal(vmIndexById(vm.id)); }, '', 'Edit VM configuration — VM must be stopped'),
-    );
-    return cells;
-}
-
-function renderVmTable() {
-    updateEditVmModal();
-    renderSnapshotModal();
-    var tbody = document.getElementById('vm-tbody');
-
-    if (vms.length === 0) {
-        rowCache = {};
-        rowSigCache = {};
-        tbody.innerHTML = '';
-        var tr = document.createElement('tr');
-        var td = document.createElement('td');
-        td.colSpan = hostBridge.isMac ? 16 : 17;
-        td.className = 'empty-state';
-        var btn = document.createElement('button');
-        btn.className = 'primary empty-state-btn';
-        btn.textContent = '+ Create your first sandbox';
-        btn.onclick = openCreateModal;
-        td.appendChild(btn);
-        tr.appendChild(td);
-        tbody.appendChild(tr);
+    const statusClass = 'vm-status ' + className;
+    if (td.title === label && td.className === statusClass) return;
+    td.className = statusClass;
+    td.title = label;
+    if (needsSpinner && td.lastElementChild) {
+        td.firstChild.nodeValue = label;
         return;
     }
+    td.textContent = label;
+    if (needsSpinner) {
+        const spin = document.createElement('span');
+        spin.className = 'spinner';
+        td.appendChild(spin);
+    }
+}
 
-    /* Drop cached rows for VMs that no longer exist. */
-    var seen = {};
-    vms.forEach(function(vm) { seen[vm.id] = true; });
-    Object.keys(rowCache).forEach(function(name) {
-        if (!seen[name]) {
-            var stale = rowCache[name];
-            if (stale.parentNode) stale.parentNode.removeChild(stale);
-            delete rowCache[name];
-            delete rowSigCache[name];
+function vmIcon(name) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    var use = document.createElementNS(svg.namespaceURI, 'use');
+    use.setAttribute('href', '#i-' + name);
+    svg.setAttribute('aria-hidden', 'true');
+    svg.appendChild(use);
+    return svg;
+}
+
+function vmAction(action, label, enabled, handler, title) {
+    var button = document.createElement('button');
+    button.className = action;
+    button.dataset.vmAction = action;
+    button.dataset.menuLabel = label;
+    button.setAttribute('aria-label', label);
+    button.title = title || label;
+    button.disabled = !enabled;
+    button.appendChild(vmIcon(action));
+    button.onclick = handler;
+    return button;
+}
+
+function updateSpecs(entry, vm) {
+    var gpu = vm.gpuName || (vm.gpuMode === 1 ? 'Default GPU' : 'None');
+    entry.dataset.os = vm.osType;
+    entry.querySelector('.os-mark').replaceChildren(vmIcon(vm.osType));
+    var specs = entry.querySelector('.resources');
+    specs.replaceChildren();
+    function spec(icon, text, title) {
+        var item = document.createElement('span');
+        item.className = 'vm-' + icon;
+        item.title = title || text;
+        if (icon !== 'system') item.appendChild(vmIcon(icon));
+        item.append(text);
+        specs.appendChild(item);
+    }
+    spec('system', vm.osName || vm.osType);
+    spec('cpu', vm.cpuCores + (vm.cpuCores === 1 ? ' core' : ' cores'), 'Virtual CPU cores');
+    spec('memory', vm.ramMb % 1024 ? vm.ramMb + ' MB' : vm.ramMb / 1024 + ' GB', vm.ramMb + ' MB of memory');
+    spec('disk', vm.hddGb + ' GB', 'Virtual disk size');
+    spec('gpu', gpu, 'GPU: ' + gpu);
+    spec('network', netNames[vm.networkMode] || 'None', 'Network mode');
+}
+
+function updateRow(entry, vm, snapshotLabel) {
+    var busy = vm.buildingVhdx || vm.starting;
+    entry.setAttribute('aria-label', vm.name);
+    var name = entry.querySelector('h2');
+    name.textContent = vm.name;
+    name.parentElement.tabIndex = gridMode ? -1 : 0;
+    var move = entry.querySelector('.grid-move');
+    move.title = vm.name + ' — Drag to swap, or click two titles';
+    move.setAttribute('aria-label', 'Swap ' + vm.name + ' with another viewer');
+    if (!gridMode) {
+        updateSpecs(entry, vm);
+        var agent = entry.querySelector('.agent-dot');
+        agent.hidden = vm.isTemplate;
+        agent.classList.toggle('online', !!vm.running && !!vm.agentOnline);
+        agent.title = (vm.running ? (vm.agentOnline ? 'Agent connected' : 'Agent disconnected') : 'Agent offline') +
+            ' — ' + (vm.agentVersion || 'Unknown version');
+        agent.setAttribute('aria-label', agent.title);
+        entry.querySelector('.agent-version').textContent = vm.running && vm.agentOnline ? vm.agentVersion || '' : '';
+    }
+    if (!hostBridge.isMac) entry.querySelector('.snap-cell').replaceChildren(makeSnapshotButton(vm.id, snapshotLabel));
+
+    var actions = entry.querySelector('.vm-actions');
+    var focused = actions.contains(document.activeElement) && document.activeElement.dataset.vmAction;
+    var primary = vm.running
+        ? vmAction('connect-idd', 'Connect', hasViewer(vm) && !busy, function() { sendCmd('connectIddVm', {vmId: vm.id}); }, 'Open the VM display')
+        : vmAction('start', 'Start', canStartVm(vm), function() { onStartVm(vmIndexById(vm.id)); }, 'Start the VM');
+    primary.append(vm.running ? 'Open' : 'Start');
+    actions.replaceChildren(primary);
+    if (gridMode && hasViewer(vm)) {
+        var zoom = vm.id === expandedVm;
+        actions.appendChild(vmAction(zoom ? 'shrink' : 'expand', zoom ? 'Show all viewers' : 'Enlarge viewer', true, function() {
+            expandedVm = expandedVm === vm.id ? null : vm.id;
+            renderMachines();
+        }));
+    }
+    if (vm.sshEnabled) {
+        var sshReady = vm.running && !busy && (vm.sshState === 2 || vm.sshState === 4);
+        var title = vm.sshState === 1 ? 'Installing OpenSSH in the guest…' :
+            vm.sshState === 3 ? 'SSH install failed' : !sshReady ? 'SSH unavailable' :
+            'Open SSH terminal on localhost:' + vm.sshPort + (vm.sshState === 4 ? ' (key deployed)' : '');
+        actions.appendChild(vmAction('ssh', 'SSH', sshReady, function() { sendCmd('sshConnect', {vmId: vm.id}); }, title));
+    }
+    actions.append(
+        vmAction('shutdown', 'Shutdown', vm.running && !busy, function() { sendCmd('shutdownVm', {vmId: vm.id}); }, 'Shut down gracefully'),
+        vmAction('stop', vm.isTemplate ? 'Cancel Template Build' : 'Force Stop', vm.running && !busy, function() { onStopVm(vmIndexById(vm.id)); }, 'Force stop immediately')
+    );
+    if (gridMode && hasViewer(vm)) {
+        const options = vmAction('window-options', 'Window Options', vm.displayOpen, () => showWindowOptions(options, vm.id));
+        options.setAttribute('aria-haspopup', 'menu');
+        actions.appendChild(options);
+    }
+    actions.append(
+        vmAction('edit', 'Edit', canEditVm(vm), function() { openEditVmModal(vmIndexById(vm.id)); }, 'Edit settings when stopped'),
+        vmAction('delete', 'Delete', !busy, function() { onDeleteVm(vmIndexById(vm.id)); }, 'Delete sandbox and disks')
+    );
+    if (focused) actions.querySelector('.' + focused)?.focus({preventScroll: true});
+}
+
+const grid = document.getElementById('vm-grid');
+let visibleSpecs = null;
+
+function hideSpecs() {
+    visibleSpecs?.classList.remove('revealed');
+    visibleSpecs = null;
+}
+
+function revealSpecs(event) {
+    if (gridMode) return;
+    const trigger = event.target.closest('.vm-info, .os-mark');
+    if (!trigger) return;
+    const entry = trigger.closest('.vm-entry');
+    const name = entry.querySelector('h2');
+    const specs = entry.querySelector('.resources');
+    const height = specs.offsetHeight;
+    name.title = !height && name.scrollWidth > name.clientWidth ? name.textContent : '';
+    if (!height) return;
+    hideSpecs();
+    const row = entry.getBoundingClientRect();
+    const top = row.bottom + height <= innerHeight ? row.bottom : row.top - height;
+    specs.style.setProperty('--spec-top', Math.max(0, top) + 'px');
+    specs.classList.add('revealed');
+    visibleSpecs = specs;
+}
+
+grid.addEventListener('pointerover', revealSpecs);
+grid.addEventListener('pointerout', hideSpecs);
+grid.addEventListener('focusin', revealSpecs);
+grid.addEventListener('focusout', hideSpecs);
+grid.addEventListener('pointerdown', hideSpecs);
+grid.addEventListener('keydown', event => { if (event.key === 'Escape') hideSpecs(); });
+grid.parentElement.addEventListener('scroll', hideSpecs);
+window.addEventListener('resize', hideSpecs);
+window.addEventListener('blur', hideSpecs);
+const gridStart = document.getElementById('grid-start');
+
+function canStartVm(vm) {
+    return vm && !vm.running && !vm.starting && !vm.buildingVhdx && !vm.shuttingDown;
+}
+
+function inGrid(vm) {
+    return vm.running || vm.starting || vm.buildingVhdx;
+}
+
+function hasViewer(vm) {
+    return vm.running && !vm.isTemplate;
+}
+
+function canStartInGrid(vm) {
+    return canStartVm(vm) && !vm.isTemplate;
+}
+
+const gridPicker = document.getElementById('grid-picker');
+const gridChoices = document.getElementById('grid-choices');
+const gridSubmit = gridPicker.querySelector('button');
+let startingSelection = false;
+
+function updateGridSubmit() {
+    const count = gridChoices.querySelectorAll(':checked').length;
+    gridSubmit.disabled = !count || startingSelection;
+    gridSubmit.textContent = count ? 'Start ' + count + (count === 1 ? ' VM' : ' VMs') : 'Start';
+}
+
+function renderGridPicker(available, running) {
+    gridStart.disabled = !available.length || startingSelection;
+    gridStart.title = available.length ? 'Choose VMs to start' : 'No stopped VMs';
+    if (!gridMode || !available.length) gridPicker.classList.remove('dropdown');
+    const dropdown = gridPicker.classList.contains('dropdown');
+    gridPicker.hidden = !gridMode || !available.length || (!!running && !dropdown);
+    gridStart.setAttribute('aria-expanded', String(dropdown));
+    gridPicker.querySelector('form').setAttribute('role', dropdown ? 'dialog' : 'group');
+    if (gridPicker.hidden) {
+        if (gridChoices.childElementCount) gridChoices.replaceChildren();
+        return;
+    }
+    const choices = new Map(Array.from(gridChoices.children, el => [el.firstChild.value, el]));
+    available.forEach((vm, i) => {
+        let label = choices.get(vm.id);
+        if (!label) {
+            label = document.createElement('label');
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.value = vm.id;
+            const icon = document.createElement('span');
+            icon.className = 'os-mark';
+            icon.appendChild(vmIcon(vm.osType));
+            label.dataset.os = vm.osType;
+            label.append(input, icon, document.createElement('span'), document.createElement('small'));
         }
+        choices.delete(vm.id);
+        if (label.title !== vm.name) label.children[2].textContent = label.title = vm.name;
+        const os = vm.osName || vm.osType;
+        if (label.lastChild.textContent !== os) label.lastChild.textContent = os;
+        if (gridChoices.children[i] !== label) gridChoices.insertBefore(label, gridChoices.children[i] || null);
     });
+    for (const stale of choices.values()) stale.remove();
+    updateGridSubmit();
+}
 
-    /* Remove any non-cached tbody children (e.g. leftover empty-state row). */
-    var kids = Array.prototype.slice.call(tbody.children);
-    kids.forEach(function(c) {
-        var cached = false;
-        for (var n in rowCache) { if (rowCache[n] === c) { cached = true; break; } }
-        if (!cached) tbody.removeChild(c);
+function closeGridPicker() {
+    if (!gridPicker.classList.contains('dropdown')) return;
+    gridPicker.classList.remove('dropdown');
+    gridStart.focus();
+    renderMachines();
+}
+
+function positionGridPicker() {
+    const bounds = gridStart.getBoundingClientRect();
+    gridPicker.style.setProperty('--menu-top', Math.ceil(bounds.bottom + 4) + 'px');
+    gridPicker.style.setProperty('--menu-right', Math.max(8, innerWidth - bounds.right) + 'px');
+}
+
+gridStart.onclick = function() {
+    if (!gridMode || !vms.some(canStartInGrid) || startingSelection) return;
+    gridPicker.classList.add('dropdown');
+    renderMachines();
+    gridChoices.querySelector('input')?.focus();
+};
+
+gridPicker.onclick = event => {
+    if (event.target === gridPicker) closeGridPicker();
+};
+gridChoices.onchange = updateGridSubmit;
+gridPicker.querySelector('form').onsubmit = async event => {
+    event.preventDefault();
+    if (!gridMode || startingSelection) return;
+    const ids = Array.from(gridChoices.querySelectorAll(':checked'), input => input.value);
+    if (!ids.length) return;
+    event.target.reset();
+    startingSelection = true;
+    try {
+        if (gridPicker.classList.contains('dropdown')) closeGridPicker();
+        else renderMachines();
+        for (const id of ids) {
+            if (!gridMode) break;
+            const idx = vmIndexById(id);
+            if (canStartInGrid(vms[idx])) await onStartVm(idx);
+        }
+    } finally {
+        startingSelection = false;
+        renderMachines();
+    }
+};
+
+function renderMachines() {
+    updateEditVmModal();
+    renderSnapshotModal();
+    var ids = new Set(vms.map(function(vm) { return vm.id; }));
+    Object.keys(rowCache).forEach(function(id) {
+        if (ids.has(id)) return;
+        if (visibleSpecs?.parentElement === rowCache[id]) hideSpecs();
+        rowCache[id].remove();
+        delete rowCache[id];
+        if (selectedVm === id) selectedVm = null;
     });
-
-    /* Skip the cell rebuild when button-relevant fields are unchanged; the
-     * install progress tick would otherwise destroy the button DOM mid-click. */
+    const members = gridMode ? vms.filter(inGrid) : [];
+    renderGridPicker(gridMode ? vms.filter(canStartInGrid) : [], members.length);
+    if (!members.some(vm => vm.id === expandedVm && hasViewer(vm))) expandedVm = null;
+    var canSwap = gridMode && members.length > 1 && !expandedVm;
+    document.getElementById('vm-section').classList.toggle('can-swap', canSwap);
+    if ((gridDrag || swapSource) && (!canSwap || (swapSource && !members.some(vm => vm.id === swapSource)))) clearSwap();
+    document.getElementById('pane-size').hidden = !canSwap || !mainLayouts.includes(paneLayout);
+    updateShareLabel();
     vms.forEach(function(vm, i) {
-        var tr = rowCache[vm.id];
-        var firstBuild = !tr;
-        if (!tr) {
-            tr = document.createElement('tr');
-            rowCache[vm.id] = tr;
+        var entry = rowCache[vm.id];
+        if (!entry) {
+            entry = document.createElement('article');
+            entry.className = 'vm-entry';
+            entry.dataset.vmId = vm.id;
+            entry.innerHTML = '<div class="os-mark"></div><div class="vm-info"><h2></h2></div>' +
+                '<div class="vm-state"><span class="agent-dot" role="img"></span><span class="vm-status"></span>' +
+                '<span class="agent-version" aria-hidden="true"></span></div>' +
+                '<div class="resources"></div>' +
+                '<div class="snap-cell"></div><div class="vm-actions"></div><div class="viewer"><progress max="100" aria-label="Disk progress" hidden></progress></div>';
+            entry.querySelector('.resources').id = 'specs-' + vm.id;
+            entry.querySelector('.vm-info').setAttribute('aria-describedby', 'specs-' + vm.id);
+            var move = document.createElement('button');
+            move.className = 'grid-move';
+            move.setAttribute('aria-pressed', 'false');
+            move.appendChild(vmIcon('grip'));
+            move.onclick = function(event) {
+                if (event.detail === 0) choosePane(entry);
+            };
+            entry.querySelector('.vm-info').prepend(move);
+            entry.onclick = function(e) {
+                if (!e.target.closest('button')) selectVm(vm.id);
+            };
+            rowCache[vm.id] = entry;
         }
+        if (grid.children[i] !== entry) grid.insertBefore(entry, grid.children[i] || null);
+        entry.hidden = gridMode && (!inGrid(vm) || !!expandedVm && expandedVm !== vm.id);
+        if (entry.hidden) return;
+        updateStatusCell(entry.querySelector('.vm-status'), vm);
+        entry.classList.toggle('provisioning', !vm.displayOpen || vm.isTemplate);
+        const progress = entry.querySelector('progress');
+        progress.hidden = !vm.buildingVhdx || vm.vhdxStaging;
+        if (!progress.hidden) progress.value = vm.vhdxProgress || 0;
+        const snapshotLabel = !hostBridge.isMac && (vm.hasSnapshots
+            ? snapshotPath(vm, selectedSnap.get(vm.id) || 'current') : 'No snapshots');
+        var sig = JSON.stringify([gridMode, expandedVm === vm.id, gridMode && vm.displayOpen, vm.name, vm.running, vm.starting, vm.buildingVhdx, vm.shuttingDown,
+            !gridMode && vm.agentOnline, !gridMode && vm.agentVersion, vm.installComplete, vm.isTemplate, vm.sshEnabled, vm.sshState,
+            vm.sshPort, vm.osType, vm.osName, vm.ramMb, vm.hddGb, vm.cpuCores, vm.gpuMode, vm.gpuId,
+            vm.gpuName, vm.networkMode, snapshotLabel]);
+        if (entry.signature !== sig) {
+            updateRow(entry, vm, snapshotLabel);
+            entry.signature = sig;
+        }
+    });
+    var empty = document.getElementById('empty-library');
+    empty.hidden = gridMode ? members.length > 0 || !gridPicker.hidden : vms.length > 0;
+    empty.querySelector('h2').textContent = gridMode ? 'No running VMs' : 'No sandboxes yet';
+    empty.querySelector('button').textContent = gridMode ? 'Exit Swarm Manager' : 'Create your first sandbox';
+    empty.querySelector('button').onclick = gridMode ? () => setGrid(false) : openCreateModal;
+    if (gridMode) {
+        if (layoutFrame) cancelAnimationFrame(layoutFrame);
+        layoutViewers();
+    }
+}
 
-        var statusTd = tr.children[2] || document.createElement('td');
-        updateStatusCell(statusTd, vm);
+let gridMode = false;
+let gridOverlay = null;
+let expandedVm = null;
+let layoutFrame = 0;
+let lastLayout = '';
+const mainLayouts = ['left', 'right', 'top', 'bottom'];
+const layoutPicker = document.getElementById('pane-layout');
+const layoutNames = {
+    auto: 'Auto', grid: 'Grid', columns: 'Columns', stack: 'Stacked rows',
+    left: 'Main left', right: 'Main right', top: 'Main top', bottom: 'Main bottom'
+};
+let paneLayout = 'auto';
+const paneShare = document.getElementById('pane-share');
+let gridOrder = [];
+let swapSource = null;
+let gridDrag = null;
 
-        var sig = [
-            i, i === selectedVm, vm.name,
-            vm.running, vm.starting, vm.buildingVhdx, vm.shuttingDown, vm.agentOnline,
-            vm.installComplete, vm.isTemplate,
-            vm.sshEnabled, vm.sshState, vm.sshPort,
-            vm.osType, vm.ramMb, vm.hddGb, vm.cpuCores,
-            vm.gpuMode, vm.gpuId, vm.gpuName, vm.networkMode,
-            selectedSnap.get(vm.id) || 'current',
-            /* Snapshot tree: take/delete/rename/branch must trigger a row rebuild
-               so makeSnapCell re-runs. These fields only change on user snapshot
-               actions (never on install-progress ticks — a VM can't be snapshotted
-               while running), so the rebuild-skip optimization above is preserved. */
-            vm.hasSnapshots, vm.snapCurrent, vm.snapCurrentBranch,
-            JSON.stringify(vm.snapshots || []), JSON.stringify(vm.baseBranches || [])
-        ].join('|');
+try {
+    const savedGrid = JSON.parse(localStorage.getItem('viewerGrid') || '{}');
+    if (Object.hasOwn(layoutNames, savedGrid.layout))
+        paneLayout = savedGrid.layout;
+    if (Number.isFinite(savedGrid.share)) paneShare.value = savedGrid.share;
+    if (Array.isArray(savedGrid.order)) gridOrder = savedGrid.order.filter(id => typeof id === 'string');
+} catch {}
 
-        if (!firstBuild && rowSigCache[vm.id] === sig) {
-            if (tbody.children[i] !== tr) {
-                tbody.insertBefore(tr, tbody.children[i] || null);
+function saveGrid() {
+    try {
+        localStorage.setItem('viewerGrid', JSON.stringify({
+            layout: paneLayout, share: paneShare.valueAsNumber, order: gridOrder
+        }));
+    } catch {}
+    renderMachines();
+}
+
+function clearSwap() {
+    var drag = gridDrag;
+    gridDrag = null;
+    if (drag && drag.button.hasPointerCapture(drag.pointer)) drag.button.releasePointerCapture(drag.pointer);
+    if (drag?.moving) {
+        drag.button.closest('.vm-entry')?.classList.remove('dragging');
+        document.getElementById('swap-hint').textContent = 'Choose another VM title to swap';
+        scheduleLayout();
+    }
+    setSwapSource(null);
+    grid.querySelector('.swap-target')?.classList.remove('swap-target');
+}
+
+function gridMachines(includeStopped = false) {
+    if (!gridOrder.length) return vms.filter(inGrid);
+    const rank = new Map(gridOrder.map((id, index) => [id, index]));
+    const machines = vms.filter(vm => inGrid(vm) || (includeStopped && rank.has(vm.id)));
+    return machines.sort((a, b) => (rank.get(a.id) ?? rank.size) - (rank.get(b.id) ?? rank.size));
+}
+
+function swapPanes(source, target) {
+    clearSwap();
+    if (!target || source === target) return;
+    var order = gridMachines(true).map(vm => vm.id);
+    var a = order.indexOf(source), b = order.indexOf(target);
+    if (a < 0 || b < 0 || rowCache[source].hidden || rowCache[target].hidden) return;
+    [order[a], order[b]] = [order[b], order[a]];
+    gridOrder = order;
+    saveGrid();
+}
+
+function setSwapSource(entry) {
+    var previous = rowCache[swapSource];
+    document.getElementById('vm-section').classList.toggle('swapping', !!entry);
+    if (previous) {
+        previous.classList.remove('swap-source');
+        previous.querySelector('.grid-move').setAttribute('aria-pressed', 'false');
+    }
+    swapSource = entry ? entry.dataset.vmId : null;
+    if (entry) {
+        entry.classList.add('swap-source');
+        entry.querySelector('.grid-move').setAttribute('aria-pressed', 'true');
+    }
+}
+
+function choosePane(entry) {
+    if (swapSource) swapPanes(swapSource, entry.dataset.vmId);
+    else setSwapSource(entry);
+}
+
+function dropPane(event) {
+    return document.elementFromPoint(event.clientX, event.clientY)?.closest('.vm-entry');
+}
+
+grid.addEventListener('pointerdown', function(event) {
+    var button = event.target.closest('.grid-move');
+    if (!button || !event.isPrimary || event.button !== 0) return;
+    button.setPointerCapture(event.pointerId);
+    gridDrag = { button, pointer: event.pointerId, x: event.clientX, y: event.clientY };
+});
+
+grid.addEventListener('pointermove', function(event) {
+    if (!gridDrag || event.pointerId !== gridDrag.pointer) return;
+    var source = gridDrag.button.closest('.vm-entry');
+    if (!gridDrag.moving) {
+        if (Math.hypot(event.clientX - gridDrag.x, event.clientY - gridDrag.y) < 5) return;
+        gridDrag.moving = true;
+        setSwapSource(source);
+        if (vms[vmIndexById(swapSource)]?.displayOpen) source.classList.add('dragging');
+        document.getElementById('swap-hint').textContent = 'Drop on a viewer to swap';
+        scheduleLayout();
+    }
+    var target = dropPane(event);
+    if (target === source) target = null;
+    if (gridDrag.target === target) return;
+    gridDrag.target?.classList.remove('swap-target');
+    target?.classList.add('swap-target');
+    gridDrag.target = target;
+});
+
+grid.addEventListener('pointerup', function(event) {
+    if (!gridDrag || gridDrag.pointer !== event.pointerId) return;
+    if (gridDrag.moving) swapPanes(swapSource, dropPane(event)?.dataset.vmId);
+    else {
+        const entry = gridDrag.button.closest('.vm-entry');
+        gridDrag = null;
+        choosePane(entry);
+    }
+});
+
+for (const name of ['pointercancel', 'lostpointercapture']) {
+    grid.addEventListener(name, event => {
+        if (gridDrag && gridDrag.pointer === event.pointerId) clearSwap();
+    });
+}
+window.addEventListener('blur', clearSwap);
+document.addEventListener('pointerdown', event => {
+    if (swapSource && !event.target.closest('.grid-move')) clearSwap();
+});
+
+function updateShareLabel() {
+    document.querySelector('#pane-size output').value = paneShare.value + '%';
+}
+
+paneShare.oninput = updateShareLabel;
+paneShare.onchange = saveGrid;
+
+function configureGrid(settings) {
+    const running = gridMachines().filter(hasViewer).map(vm => vm.id);
+    const focus = settings.expandedVmId;
+    if (settings.order?.some(id => !running.includes(id)) ||
+        (focus && focus !== 'all' && !running.includes(focus))) return;
+    clearSwap();
+    if (settings.reset) {
+        gridOrder = [];
+        paneLayout = 'auto';
+        paneShare.value = 60;
+    }
+    if (settings.layout) paneLayout = settings.layout;
+    if (settings.mainPercent !== undefined) paneShare.value = settings.mainPercent;
+    if (settings.order) {
+        gridOrder = settings.order.slice();
+        if (gridOrder.length && !settings.reset)
+            gridOrder.push(...running.filter(id => !gridOrder.includes(id)));
+    }
+    if (settings.reset || focus !== undefined) expandedVm = focus && focus !== 'all' ? focus : null;
+    saveGrid();
+}
+
+const gridView = document.getElementById('grid-view');
+const gridLaunch = document.getElementById('grid-launch');
+const gridWindowed = document.getElementById('grid-windowed');
+const gridDisplays = document.getElementById('grid-displays');
+const gridMonitors = document.getElementById('grid-monitors');
+
+function launchGrid(monitorId) {
+    gridLaunch.hidePopover();
+    sendCmd('gridLaunch', {monitorId});
+}
+
+function showGridMonitors(monitors) {
+    if (!gridLaunch.matches(':popover-open')) return;
+    gridMonitors.replaceChildren(...monitors.map((monitor, index) => {
+        const button = document.createElement('button');
+        const number = monitor.id.match(/DISPLAY([0-9]+)$/)?.[1] || index + 1;
+        const display = 'Display ' + number;
+        button.textContent = monitor.name === monitor.id ? display : monitor.name;
+        if (monitors.length > 1 && button.textContent !== display) {
+            const label = document.createElement('span');
+            label.textContent = display;
+            button.appendChild(label);
+        }
+        button.onclick = () => launchGrid(monitor.id);
+        return button;
+    }));
+    gridDisplays.disabled = !monitors.length;
+}
+
+function showDisplays(open) {
+    gridMonitors.hidden = !open;
+    gridDisplays.setAttribute('aria-expanded', String(open));
+}
+
+gridView.onclick = event => {
+    if (!gridMode) {
+        gridWindowed.autofocus = event.detail === 0;
+        return;
+    }
+    event.preventDefault();
+    setGrid(false);
+};
+gridLaunch.addEventListener('beforetoggle', event => {
+    if (event.newState !== 'open') return;
+    showDisplays(false);
+    gridDisplays.disabled = true;
+    sendCmd('gridMonitors');
+});
+gridLaunch.addEventListener('toggle', () => {
+    if (hostBridge.isWebView2) reportMinSize();
+});
+gridWindowed.onclick = () => launchGrid();
+gridWindowed.onpointerenter = () => showDisplays(false);
+gridDisplays.onpointerenter = () => showDisplays(true);
+gridDisplays.onclick = event => {
+    showDisplays(true);
+    if (event.detail === 0) gridMonitors.firstElementChild?.focus();
+};
+gridLaunch.onkeydown = event => {
+    const inDisplays = gridMonitors.contains(event.target);
+    if (event.key === 'ArrowRight' && event.target === gridDisplays) gridDisplays.click();
+    else if ((event.key === 'ArrowLeft' || event.key === 'Escape') && !gridMonitors.hidden) {
+        showDisplays(false);
+        gridDisplays.focus();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        const buttons = Array.from((inDisplays ? gridMonitors : gridLaunch).querySelectorAll(':scope > button:enabled'));
+        const next = buttons.indexOf(event.target) + (event.key === 'ArrowDown' ? 1 : -1);
+        buttons[(next + buttons.length) % buttons.length]?.focus();
+    } else return;
+    event.preventDefault();
+};
+
+function setGrid(enabled, notify = true) {
+    if (gridMode === enabled) return;
+    hideSpecs();
+    gridMode = enabled;
+    if (enabled) document.getElementById('vm-scroll').scrollTop = 0;
+    else {
+        expandedVm = null;
+        gridOverlay = null;
+        positionGridToolbar();
+    }
+    document.getElementById('vm-section').classList.toggle('workspace', enabled);
+    gridLaunch.hidePopover();
+    gridView.popoverTargetElement = enabled ? null : gridLaunch;
+    gridView.querySelector('span').textContent = enabled ? 'Exit Swarm Manager' : 'Swarm Manager';
+    if (!enabled && notify) hostBridge.send('viewerGrid', {active: false});
+    lastLayout = '';
+    renderMachines();
+}
+
+function paneRects(mode, count, bounds) {
+    const rects = [];
+    if (!count) return rects;
+    if (count === 1) mode = 'auto';
+    var x = 0, y = 0, w = 1, h = 1;
+    function place(left, top, width, height) {
+        rects.push({left, top, width, height});
+    }
+    if (mainLayouts.includes(mode)) {
+        var share = paneShare.valueAsNumber / 100;
+        var side = mode === 'left' || mode === 'right';
+        place(mode === 'right' ? 1 - share : 0, mode === 'bottom' ? 1 - share : 0,
+            side ? share : 1, side ? 1 : share);
+        count--;
+        if (side) w -= share;
+        else h -= share;
+        if (mode === 'left') x = share;
+        if (mode === 'top') y = share;
+    }
+
+    var width = bounds.width * w;
+    var height = bounds.height * h;
+    var rows = 1;
+    var best = Infinity;
+    if (mode === 'grid') rows = Math.ceil(count / Math.ceil(Math.sqrt(count)));
+    else if (mode === 'columns') rows = Math.ceil(count / Math.max(1, Math.floor(width / 160)));
+    else if (mode === 'stack') rows = Math.min(count, Math.max(1, Math.floor(height / 120)));
+    else {
+        for (var n = 1; n <= count; n++) {
+            var score = 0;
+            for (var r = 0; r < n; r++) {
+                var cols = Math.floor(count / n) + (r < count % n ? 1 : 0);
+                var aspect = Math.max(1, width / cols - 2) / Math.max(1, height / n - 18);
+                score += cols * Math.abs(Math.log(aspect * 9 / 16));
             }
-            return;
+            if (score < best) { rows = n; best = score; }
         }
-        rowSigCache[vm.id] = sig;
+    }
+    for (var row = 0; row < rows; row++) {
+        var columns = Math.floor(count / rows) + (row < count % rows ? 1 : 0);
+        for (var col = 0; col < columns; col++)
+            place(x + col * w / columns, y + row * h / rows, w / columns, h / rows);
+    }
+    return rects;
+}
 
-        tr.className = (i === selectedVm ? 'selected ' : '') +
-                       (vm.running ? 'running' : 'stopped');
-        tr.onclick = function(e) {
-            if (e.target.closest('.icon-btn')) return;
-            if (e.target.closest('.snap-cell')) return;
-            selectVm(vmIndexById(vm.id));
-        };
+for (const [mode, name] of Object.entries(layoutNames)) {
+    const button = document.createElement('button');
+    button.value = mode;
+    button.title = name;
+    button.setAttribute('aria-label', name);
+    if (mode === 'auto') button.textContent = name;
+    button.onclick = () => configureGrid({layout: mode, expandedVmId: 'all'});
+    layoutPicker.appendChild(button);
+}
 
-        var cells = buildRowCells(vm, i, statusTd);
+let layoutPreviewKey;
+function drawLayouts(count, bounds) {
+    const key = [count, bounds.width, bounds.height, paneShare.value, paneLayout, !!expandedVm].join(':');
+    if (key === layoutPreviewKey) return;
+    layoutPreviewKey = key;
+    for (const button of layoutPicker.children) {
+        const mode = button.value;
+        const selected = paneLayout === mode;
+        button.setAttribute('aria-pressed', String(selected && !expandedVm));
+        button.hidden = count < 2 || (mode === 'grid' && count === 2 && !selected);
+        if (button.hidden || mode === 'auto') continue;
+        const rects = paneRects(mode, count, bounds);
+        const preview = rects.map(({left, top, width, height}) =>
+            '<rect x="' + left * 18 + '" y="' + top * 10 + '" width="' + width * 18 +
+            '" height="' + height * 10 + '"/>').join('');
+        button.innerHTML = '<svg aria-hidden="true" viewBox="-1 -1 20 12">' + preview + '</svg>';
+    }
+}
 
-        for (var c = 0; c < cells.length; c++) {
-            var newCell = cells[c];
-            var oldCell = tr.children[c];
-            if (oldCell === newCell) continue;
-            if (oldCell) tr.replaceChild(newCell, oldCell);
-            else tr.appendChild(newCell);
+const shiftedControls = new Set();
+
+function positionGridToolbar() {
+    for (const control of shiftedControls) control.style.translate = '';
+    shiftedControls.clear();
+    if (!gridOverlay) return;
+    const bar = document.querySelector('.library-bar');
+    if (gridOverlay.top >= bar.offsetHeight || gridOverlay.bottom <= 0) return;
+    const controls = bar.querySelectorAll('#grid-layout button, #pane-size, #swap-hint, .library-bar > button');
+    const items = [];
+    for (const el of controls) {
+        const left = el.offsetLeft, width = el.offsetWidth, top = el.offsetTop;
+        if (width && top < gridOverlay.bottom && top + el.offsetHeight > gridOverlay.top)
+            items.push({el, left, right: left + width, width});
+    }
+    const first = items.findIndex(item => item.right > gridOverlay.left);
+    if (first < 0 || items[first].left >= gridOverlay.right) return;
+    const last = items.findLastIndex(item => item.left < gridOverlay.right);
+    let edge = gridOverlay.right;
+    const shifts = [];
+    for (let i = first; i < items.length && items[i].left < edge; ++i) {
+        shifts.push([items[i].el, edge - items[i].left]);
+        edge += items[i].width + 2;
+    }
+    if (edge > innerWidth) {
+        shifts.length = 0;
+        edge = gridOverlay.left;
+        for (let i = last; i >= 0 && items[i].right > edge; --i) {
+            shifts.push([items[i].el, edge - items[i].right]);
+            edge -= items[i].width + 2;
         }
-        while (tr.children.length > cells.length) tr.removeChild(tr.lastChild);
+        if (edge < 0) return;
+    }
+    for (const [el, shift] of shifts) {
+        el.style.translate = shift + 'px';
+        shiftedControls.add(el);
+    }
+}
 
-        if (tbody.children[i] !== tr) {
-            tbody.insertBefore(tr, tbody.children[i] || null);
+function layoutViewers() {
+    layoutFrame = 0;
+    if (!gridMode || !innerWidth || !innerHeight) return;
+    const members = gridMachines();
+    const running = members.filter(hasViewer);
+    const visible = expandedVm ? members.filter(vm => vm.id === expandedVm) : members;
+    const bounds = grid.getBoundingClientRect();
+    drawLayouts(members.length, bounds);
+    if (hostBridge.isMac) positionGridToolbar();
+    paneRects(paneLayout, visible.length, bounds).forEach(({left, top, width, height}, index) => {
+        const style = rowCache[visible[index].id].style;
+        style.setProperty('--left', left * 100 + '%');
+        style.setProperty('--top', top * 100 + '%');
+        style.setProperty('--width', width * 100 + '%');
+        style.setProperty('--height', height * 100 + '%');
+        let titleInset = 0, actionsInset = 0;
+        const headerTop = bounds.top + top * bounds.height;
+        if (gridOverlay && headerTop < gridOverlay.bottom && headerTop + 17 > gridOverlay.top) {
+            const start = bounds.left + left * bounds.width;
+            const end = start + width * bounds.width;
+            const leftSpace = gridOverlay.left - start;
+            const rightSpace = end - gridOverlay.right;
+            if (end > gridOverlay.left && start < gridOverlay.right) {
+                if (rightSpace < 190 && leftSpace > rightSpace)
+                    actionsInset = Math.min(end - gridOverlay.left, Math.max(0, end - start - 200));
+                else if (leftSpace < 130 && rightSpace > leftSpace)
+                    titleInset = Math.min(gridOverlay.right - start, Math.max(0, end - start - 200));
+            }
         }
+        style.setProperty('--title-inset', titleInset + 'px');
+        style.setProperty('--actions-inset', actionsInset + 'px');
+    });
+    const dropdown = gridPicker.classList.contains('dropdown');
+    if (dropdown) positionGridPicker();
+    const modals = document.querySelectorAll('.modal-overlay.active');
+    const modal = modals[0];
+    const covered = dropdown || !!modal;
+    if (covered && (gridDrag || swapSource)) clearSwap();
+    var panes = running.map(function(vm) {
+        var rect = rowCache[vm.id].querySelector('.viewer').getBoundingClientRect();
+        return { vmId: vm.id, left: Math.round(rect.left), top: Math.round(rect.top),
+            right: Math.round(rect.right), bottom: Math.round(rect.bottom) };
+    });
+    var data = {active: true, width: innerWidth, height: innerHeight, covered, panes,
+        layout: paneLayout, mainPercent: paneShare.valueAsNumber, expandedVmId: expandedVm || 'all'};
+    if (gridDrag?.moving && running.some(vm => vm.id === swapSource && vm.displayOpen)) data.dragVmId = swapSource;
+    const overlay = dropdown && !modal ? gridPicker : !dropdown && modals.length === 1 ? modal : null;
+    const panel = overlay?.querySelector('.grid-panel');
+    if (panel) {
+        const {left, top, right, bottom} = panel.getBoundingClientRect();
+        data.panel = {left: Math.floor(left), top: Math.floor(top), right: Math.ceil(right), bottom: Math.ceil(bottom)};
+    }
+    var signature = JSON.stringify([data, running.map(vm => [vm.agentOnline, vm.displayReady, vm.displayOpen])]);
+    if (lastLayout !== signature) {
+        lastLayout = signature;
+        hostBridge.send('viewerGrid', data);
+    }
+}
+
+function scheduleLayout() {
+    if (gridMode && !layoutFrame) layoutFrame = requestAnimationFrame(layoutViewers);
+}
+
+new ResizeObserver(function() {
+    if (!gridMode && minSizeReported) reportMinSize();
+    else scheduleLayout();
+}).observe(grid);
+const panels = new ResizeObserver(scheduleLayout);
+document.querySelectorAll('.grid-panel').forEach(panel => panels.observe(panel));
+gridStart.addEventListener('transitionend', scheduleLayout);
+const overlayObserver = new MutationObserver(function() {
+    if (gridMode) scheduleLayout();
+    else if (hostBridge.isWebView2 && minSizeReported) reportMinSize();
+});
+document.querySelectorAll('.modal-overlay').forEach(el =>
+    overlayObserver.observe(el, {attributes: true, attributeFilter: ['class']}));
+
+const logOverlay = document.getElementById('log-overlay');
+const logOutput = document.getElementById('log-output');
+
+function appendLog(message) {
+    const follow = logOverlay.classList.contains('active') &&
+        logOutput.scrollTop + logOutput.clientHeight >= logOutput.scrollHeight - 4;
+    logOutput.append(new Date().toLocaleTimeString() + '   ' + message + '\n');
+    if (logOutput.childNodes.length > 500) logOutput.firstChild.remove();
+    if (follow) logOutput.scrollTop = logOutput.scrollHeight;
+}
+
+function openLog() {
+    logOverlay.classList.add('active');
+    logOutput.scrollTop = logOutput.scrollHeight;
+    logOverlay.querySelector('.modal-buttons button').focus();
+}
+
+logOverlay.addEventListener('click', function(event) {
+    if (gridMode && event.target === this) closeLog();
+});
+
+function closeLog() {
+    logOverlay.classList.remove('active');
+    document.getElementById('btn-show-log').focus();
+}
+
+function showWindowOptions(button, id) {
+    const rect = button.getBoundingClientRect();
+    sendCmd('vmContextMenu', {
+        vmId: id, items: [{action: button.dataset.vmAction, label: button.dataset.menuLabel}],
+        x: Math.round(hostBridge.isMac ? rect.right : rect.left), y: Math.min(innerHeight, Math.round(rect.bottom + 2)),
+        width: innerWidth, height: innerHeight
     });
 }
 
-function makeCell(text, title) {
-    var td = document.createElement('td');
-    td.textContent = text;
-    if (title) td.title = title;
-    return td;
+function vmContextItems(id) {
+    var row = rowCache[id], index = vmIndexById(id);
+    if (!row || index < 0) return null;
+    selectVm(id);
+    var order = ['window-options', 'start', 'connect-idd', 'ssh', 'shutdown', 'stop', 'edit', 'snapshots', 'delete'];
+    var buttons = order.map(function(action) { return row.querySelector('[data-vm-action="' + action + '"]'); })
+        .filter(function(btn) { return btn && !btn.disabled; });
+    const items = buttons.map(btn => ({action: btn.dataset.vmAction, label: btn.dataset.menuLabel}));
+    return {vmId: id, items};
 }
 
-function makeIconCell(cls, icon, active, handler, extraClass, title) {
-    var td = document.createElement('td');
-    td.className = 'icon-col';
-    var btn = document.createElement('button');
-    btn.className = 'icon-btn ' + cls + (active ? '' : ' inactive') + (extraClass ? ' ' + extraClass : '');
-    btn.textContent = icon;
-    if (title) btn.title = title;
-    if (active) btn.onclick = handler;
-    else btn.disabled = true;
-    td.appendChild(btn);
-    return td;
+function takeVmContextItems() {
+    var target = vmContextTarget;
+    vmContextTarget = null;
+    return target ? vmContextItems(target) : null;
 }
+
+function invokeVmContextAction(id, action) {
+    var index = vmIndexById(id);
+    if (pendingConfirm || index < 0) return;
+    if (action === 'start') return onStartVm(index);
+    var row = rowCache[id];
+    if (!row || row.hidden) return;
+    var button = Array.from(row.querySelectorAll('[data-vm-action]')).find(function(btn) { return btn.dataset.vmAction === action; });
+    if (button && !button.disabled) button.click();
+}
+
+document.addEventListener('contextmenu', function(event) {
+    var row = event.target.closest('#vm-grid [data-vm-id]');
+    vmContextTarget = row ? row.dataset.vmId : null;
+    if (hostBridge.isMac && row) {
+        event.preventDefault();
+        var menu = takeVmContextItems();
+        if (menu && menu.items.length) sendCmd('vmContextMenu', Object.assign(menu, { x: event.clientX / innerWidth, y: event.clientY / innerHeight }));
+    }
+});
 
 /* ---- VM Selection ---- */
 
-function selectVm(idx) {
-    if (!vms[idx]) return;
-    selectedVm = idx;
-    renderVmTable();
-    sendCmd('selectVm', { vmId: vms[idx].id });
+function selectVm(id) {
+    if (id === selectedVm) return;
+    rowCache[selectedVm]?.classList.remove('selected');
+    selectedVm = id;
+    rowCache[id].classList.add('selected');
 }
 
 function updateVmList(next) {
-    var selectedId = vms[selectedVm] && vms[selectedVm].id;
     selectedSnap.forEach(function(value, id) {
         var before = vms.find(function(vm) { return vm.id === id; });
         var after = next.find(function(vm) { return vm.id === id; });
@@ -1230,28 +2135,42 @@ function updateVmList(next) {
             selectedSnap.delete(id);
     });
     vms = next;
-    selectedVm = selectedId ? vmIndexById(selectedId) : -1;
 }
 
 function vmIndexById(id) {
     return vms.findIndex(function(vm) { return vm.id === id; });
 }
 
+function canEditVm(vm) {
+    return vm.installComplete && !vm.isTemplate && !vm.running && !vm.starting && !vm.buildingVhdx;
+}
+
 function openEditVmModal(idx) {
     var vm = vms[idx];
-    if (!vm || vm.running || vm.buildingVhdx) return;
-    editVmState = { id: vm.id, name: vm.name, initial: Object.assign({}, vm), previousFocus: rowCache[vm.id].querySelector('.edit') };
+    if (!vm || !canEditVm(vm)) return;
+    editVmState = {
+        id: vm.id, name: vm.name, initial: Object.assign({}, vm), netAdapter: vm.netAdapter || '',
+        gpuEditable: !hostBridge.isMac || vm.osType === 'windows11' || vm.osType === 'ubuntu2604lts',
+        previousFocus: rowCache[vm.id].querySelector('.edit')
+    };
     document.getElementById('edit-vm-title').textContent = 'Edit ' + vm.name;
     document.getElementById('edit-ram-size').value = vm.ramMb;
-    document.getElementById('edit-ram-size').min = hostBridge.isMac ? 512 : 4000;
+    document.getElementById('edit-ram-size').min = 4096;
     document.getElementById('edit-cpu-cores').value = vm.cpuCores;
     document.getElementById('edit-hdd-size').value = vm.hddGb;
     document.getElementById('edit-hdd-size').min = vm.hddGb;
-    document.getElementById('edit-hdd-hint').textContent = vm.osType === 'Windows'
-        ? 'Grow only. Then in Windows: Disk Management → right-click C: → Extend Volume.'
-        : 'Grow only. Then extend the root partition inside the guest.';
+    document.getElementById('edit-gpu-label').style.display = editVmState.gpuEditable ? '' : 'none';
+    document.getElementById('edit-gpu-row').style.display = editVmState.gpuEditable ? '' : 'none';
+    if (hostBridge.isMac) {
+        var gpuSelect = document.getElementById('edit-gpu-mode');
+        gpuSelect.options[0].hidden = gpuSelect.options[0].disabled = true;
+        gpuSelect.options[1].textContent = vm.osType === 'windows11' ? 'Software (WARP)' : 'Software';
+    }
     setGpuSelection('edit-gpu-mode', vm);
+    document.getElementById('edit-gpu-memory-size').value = vm.gpuMemoryMb || '';
     document.getElementById('edit-net-mode').value = String(vm.networkMode);
+    setEditAdapter(vm.netAdapter);
+    onNetModeChange('edit-');
     updateEditVmModal();
     document.getElementById('edit-vm-overlay').classList.add('active');
     document.getElementById('edit-ram-size').focus();
@@ -1277,12 +2196,16 @@ function restoreVmModalFocus(state, selector) {
 function editVmValues() {
     var values = {
         ramMb: document.getElementById('edit-ram-size').valueAsNumber,
-        cpuCores: document.getElementById('edit-cpu-cores').valueAsNumber
+        cpuCores: document.getElementById('edit-cpu-cores').valueAsNumber,
+        hddGb: document.getElementById('edit-hdd-size').valueAsNumber
     };
-    if (!hostBridge.isMac) {
+    if (editVmState.gpuEditable) {
         Object.assign(values, selectedGpu('edit-gpu-mode'));
+        if (hostBridge.isMac && values.gpuId === metalGpuId) values.gpuMemoryMb = metalMemoryValue('edit-');
+    }
+    if (!hostBridge.isMac) {
         values.networkMode = Number(document.getElementById('edit-net-mode').value);
-        values.hddGb = document.getElementById('edit-hdd-size').valueAsNumber;
+        values.netAdapter = editVmState.netAdapter;
     }
     return values;
 }
@@ -1290,15 +2213,13 @@ function editVmValues() {
 function editVmValidationError(values) {
     if (!Number.isInteger(values.cpuCores) || values.cpuCores < 1 || values.cpuCores > 2147483647)
         return 'CPU cores must be a whole number of at least 1.';
-    var minRam = hostBridge.isMac ? 512 : 4000;
+    var minRam = 4096;
     if (values.ramMb !== editVmState.initial.ramMb &&
         (!Number.isInteger(values.ramMb) || values.ramMb < minRam || values.ramMb > 2147483647))
         return 'RAM must be a whole number of at least ' + minRam + ' MB.';
-    if (values.hddGb !== undefined && values.hddGb !== editVmState.initial.hddGb) {
-        if (editVmState.initial.isTemplate) return 'Template disks cannot be resized.';
-        if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 65536)
-            return 'Disk size can only be increased (currently ' + editVmState.initial.hddGb + ' GB, max 65536 GB).';
-    }
+    if (!Number.isInteger(values.hddGb) || values.hddGb < editVmState.initial.hddGb || values.hddGb > 2147483647)
+        return 'Disk size must be a whole number of at least ' + editVmState.initial.hddGb + ' GB.';
+    if (values.gpuMemoryMb !== undefined) return metalMemoryError('edit-') || '';
     return '';
 }
 
@@ -1307,10 +2228,22 @@ function updateEditVmModal() {
     var vm = vms[vmIndexById(editVmState.id)];
     if (!vm) { closeEditVmModal(); return; }
     document.getElementById("edit-vm-title").textContent = "Edit " + vm.name;
+    setMetalMemoryVisibility('edit-', hostBridge.isMac && editVmState.gpuEditable && selectedGpu('edit-gpu-mode').gpuId === metalGpuId);
     var values = editVmValues();
     var conflict = false;
-    var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores' };
-    if (!hostBridge.isMac) fields.networkMode = 'edit-net-mode';
+    var fields = { ramMb: 'edit-ram-size', cpuCores: 'edit-cpu-cores', hddGb: 'edit-hdd-size' };
+    var disk = document.getElementById('edit-hdd-size');
+    disk.min = vm.hddGb;
+    if (!hostBridge.isMac) {
+        fields.networkMode = 'edit-net-mode';
+        if (vm.netAdapter !== editVmState.initial.netAdapter) {
+            if (values.netAdapter === (editVmState.initial.netAdapter || '')) {
+                editVmState.netAdapter = vm.netAdapter || '';
+                setEditAdapter(vm.netAdapter);
+            }
+            editVmState.initial.netAdapter = vm.netAdapter;
+        }
+    }
     Object.keys(fields).forEach(function(field) {
         if (vm[field] === editVmState.initial[field]) return;
         if (values[field] !== editVmState.initial[field] && values[field] !== vm[field]) {
@@ -1320,7 +2253,8 @@ function updateEditVmModal() {
         document.getElementById(fields[field]).value = vm[field];
         editVmState.initial[field] = vm[field];
     });
-    if (!hostBridge.isMac && gpuSelectionValue(vm) !== gpuSelectionValue(editVmState.initial)) {
+    updateNetworkSelector('edit-');
+    if (values.gpuMode !== undefined && gpuSelectionValue(vm) !== gpuSelectionValue(editVmState.initial)) {
         if (gpuSelectionValue(values) !== gpuSelectionValue(editVmState.initial) &&
             gpuSelectionValue(values) !== gpuSelectionValue(vm)) conflict = true;
         else {
@@ -1329,41 +2263,106 @@ function updateEditVmModal() {
             editVmState.initial.gpuId = vm.gpuId;
         }
     }
-    var disabled = vm.running || vm.buildingVhdx || vm.starting;
+    var disabled = !canEditVm(vm);
     document.querySelectorAll('#edit-vm-overlay input, #edit-vm-overlay select').forEach(function(el) {
         el.disabled = !!disabled;
     });
+    var diskError = vm.hasSnapshots ? 'Disk growth requires a VM without snapshots or branches.' : vm.diskResizeAgentError;
+    disk.disabled = disabled || !!diskError;
+    disk.parentElement.title = diskError || '';
     var values = editVmValues();
-    var error = disabled ? 'Stop the VM before editing its configuration.' :
+    var error = disabled ? 'Only fully installed, stopped VMs can be edited.' :
         conflict ? 'These settings changed in another interface. Reopen this editor to review the latest values.' : editVmValidationError(values);
     document.getElementById('edit-vm-warn').textContent = error;
     document.getElementById('btn-save-edit-vm').disabled = !!error;
 }
 
-function saveEditVm() {
-    if (!editVmState) return;
+function submitVmEdit(vmId, edit, awaitResult) {
+    if (edit.field !== 'hddGb' && !awaitResult) {
+        sendCmd('editVm', Object.assign({ vmId: vmId }, edit));
+        return;
+    }
+    if (vmIndexById(vmId) < 0) return Promise.resolve('The VM is no longer available.');
+    return new Promise(function(resolve) {
+        var requestId = ++vmEditRequestId;
+        pendingVmEdit = { requestId: requestId, resolve: resolve };
+        sendCmd('editVm', Object.assign({ vmId: vmId, requestId: requestId }, edit));
+    });
+}
+
+async function saveEditVm() {
+    if (!editVmState || pendingConfirm || pendingVmEdit) return;
     updateEditVmModal();
     if (!editVmState || document.getElementById('btn-save-edit-vm').disabled) return;
-    var idx = vmIndexById(editVmState.id);
+    var draft = editVmState;
+    var vm = vms[vmIndexById(draft.id)];
     var values = editVmValues();
-    if (values.ramMb !== editVmState.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
-    var gpuChanged = !hostBridge.isMac &&
-        gpuSelectionValue(values) !== gpuSelectionValue(editVmState.initial) &&
-        gpuSelectionValue(values) !== gpuSelectionValue(vms[idx]);
-    var fields = Object.keys(values).filter(function(field) {
-        return field !== 'gpuMode' && field !== 'gpuId' &&
-            values[field] !== editVmState.initial[field] && values[field] !== vms[idx][field];
+    var edits = [];
+    var adapterChanged = values.netAdapter !== (draft.initial.netAdapter || '');
+    if (values.ramMb !== draft.initial.ramMb) values.ramMb = alignRamMb(values.ramMb);
+    if (!hostBridge.isMac && (values.networkMode !== draft.initial.networkMode ||
+        (values.networkMode === 2 && adapterChanged))) {
+        var netAdapter = adapterChanged ? values.netAdapter : document.getElementById('edit-net-adapter').value;
+        edits.push({
+            field: 'networkMode', value: String(values.networkMode),
+            netAdapter: values.networkMode === 2 ? netAdapter : undefined
+        });
+    }
+    ['ramMb', 'cpuCores'].forEach(function(field) {
+        if (values[field] !== draft.initial[field] && values[field] !== vm[field])
+            edits.push({ field: field, value: String(values[field]) });
     });
-    closeEditVmModal();
-    fields.forEach(function(field) {
-        sendCmd('editVm', { vmId: vms[idx].id, field: field, value: String(values[field]) });
-    });
-    if (gpuChanged)
-        sendCmd('editVm', { vmId: vms[idx].id, field: 'gpuMode', value: String(values.gpuMode), gpuId: values.gpuId });
+    var gpuChanged = values.gpuMode !== undefined && gpuSelectionValue(values) !== gpuSelectionValue(draft.initial) &&
+        gpuSelectionValue(values) !== gpuSelectionValue(vm);
+    var memoryChanged = values.gpuMemoryMb !== undefined && values.gpuMemoryMb !== vm.gpuMemoryMb;
+    if (gpuChanged || memoryChanged) {
+        edits.push({ field: 'gpuMode', value: String(values.gpuMode), gpuId: values.gpuId,
+            gpuMemoryMb: values.gpuMemoryMb });
+    }
+
+    if (values.hddGb > vm.hddGb) {
+        var result = await showModal(
+            'Increase Disk Size?',
+            'Increasing the disk to ' + values.hddGb + ' GB is permanent. You cannot reduce its size afterward.',
+            'Increase Disk Size',
+            {
+                cancelText: 'Cancel Disk Size Increase', confirmClass: 'primary',
+                progressText: 'Increasing disk size…',
+                action: function() { return submitVmEdit(draft.id, { field: 'hddGb', value: values.hddGb }); }
+            }
+        );
+        if (typeof result === 'string') {
+            showModal('Error', result, 'OK');
+            return;
+        }
+        if (editVmState !== draft) return;
+        if (result === false) {
+            document.getElementById('edit-hdd-size').value = draft.initial.hddGb;
+            updateEditVmModal();
+            return;
+        }
+    }
+    if (memoryChanged) {
+        for (const edit of edits) {
+            var saved = await submitVmEdit(draft.id, edit, true);
+            if (typeof saved === 'string') {
+                showModal('Error', saved, 'OK');
+                return;
+            }
+            if (editVmState !== draft) return;
+        }
+        closeEditVmModal();
+    } else {
+        closeEditVmModal();
+        for (const edit of edits) submitVmEdit(draft.id, edit);
+    }
 }
 
 document.getElementById('edit-vm-overlay').addEventListener('input', updateEditVmModal);
 document.getElementById('edit-vm-overlay').addEventListener('change', updateEditVmModal);
+document.getElementById('edit-net-adapter').addEventListener('change', function() {
+    if (editVmState) editVmState.netAdapter = this.value;
+});
 document.getElementById('edit-ram-size').addEventListener('change', function() {
     if (Number.isInteger(this.valueAsNumber)) this.value = alignRamMb(this.valueAsNumber);
     updateEditVmModal();
@@ -1390,6 +2389,7 @@ function openSettingsModal() {
     settingsPreviousFocus = document.activeElement;
     document.getElementById('settings-overlay').classList.add('active');
     document.getElementById('viewer-window-mode').focus();
+    document.getElementById('btn-save-settings').disabled = true;
     sendCmd('getViewerSettings');
 }
 
@@ -1404,6 +2404,7 @@ function closeSettingsModal() {
 function onViewerSettings(msg) {
     document.getElementById('viewer-window-mode').value = String(msg.windowMode);
     document.getElementById('viewer-remember-placement').checked = !!msg.rememberPlacement;
+    document.getElementById('btn-save-settings').disabled = false;
 }
 
 function saveSettings() {
@@ -1440,30 +2441,39 @@ function onStopVm(idx) {
             }
         });
     } else {
-        if (localStorage.getItem('suppress_force_stop_warn') === '1') {
-            sendCmd('stopVm', { vmId: vm.id });
-        } else {
-            showForceStopModal(idx);
-        }
+        sendCmd('stopVm', { vmId: vm.id, checkOnly: true });
     }
 }
 
-function showForceStopModal(idx) {
+function onForceStopCheck(msg) {
+    var idx = vmIndexById(msg.vmId);
+    var vm = vms[idx];
+    if (!vm || !vm.running || pendingConfirm) return;
+    if (msg.transfersPending || localStorage.getItem('suppress_force_stop_warn') !== '1') {
+        showForceStopModal(idx, !!msg.transfersPending);
+    } else {
+        sendCmd('stopVm', { vmId: vm.id });
+    }
+}
+
+function showForceStopModal(idx, transfersPending) {
     var vm = vms[idx];
     if (!vm) return;
     document.getElementById('modal-title').textContent = 'Force Stop';
     document.getElementById('modal-message').textContent =
-        'Force Stop will immediately power-off "' + vms[idx].name + '" which may result in corruption of its data.';
+        (transfersPending ? 'File transfers are in progress or queued for this VM. Force Stop will cancel these transfers.\n\n' : '') +
+        'Force Stop will immediately power-off "' + vm.name + '" which may result in corruption of its data.' +
+        (transfersPending ? '\n\nAre you sure you want to force stop this VM?' : '');
     document.getElementById('modal-confirm-btn').textContent = 'Force Stop';
 
     var cb = document.getElementById('modal-dont-show');
-    if (cb) { cb.checked = false; cb.parentElement.style.display = ''; }
+    if (cb) { cb.checked = false; cb.parentElement.style.display = transfersPending ? 'none' : ''; }
 
     document.getElementById('modal-overlay').classList.add('active');
     pendingConfirm = { resolve: function(confirmed) {
         if (confirmed) {
-            if (cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
-            sendCmd('stopVm', { vmId: vm.id });
+            if (!transfersPending && cb && cb.checked) localStorage.setItem('suppress_force_stop_warn', '1');
+            sendCmd('stopVm', { vmId: vm.id, fileTransfersConfirmed: transfersPending });
         }
         if (cb) cb.parentElement.style.display = 'none';
     }};
@@ -1526,17 +2536,17 @@ function snapshotPath(vm, value) {
     return path;
 }
 
-function makeSnapCell(vm, vmIdx) {
-    var td = document.createElement('td');
-    td.className = 'snap-cell';
+function makeSnapshotButton(id, label) {
     var button = document.createElement('button');
     button.className = 'snap-open';
-    button.textContent = vm.hasSnapshots ? snapshotPath(vm, selectedSnap.get(vm.id) || 'current') : 'No snapshots';
+    button.dataset.vmAction = 'snapshots';
+    button.dataset.menuLabel = 'Snapshots';
+    button.textContent = label;
     button.title = 'Snapshots — ' + button.textContent;
     button.setAttribute('aria-haspopup', 'dialog');
-    button.onclick = function(e) { e.stopPropagation(); openSnapshotModal(vmIndexById(vm.id)); };
-    td.appendChild(button);
-    return td;
+    button.onclick = function(e) { e.stopPropagation(); openSnapshotModal(vmIndexById(id)); };
+    button.prepend(vmIcon('branch'));
+    return button;
 }
 
 function openSnapshotModal(idx) {
@@ -1611,7 +2621,7 @@ function renderSnapshotModal() {
             snapshotModal.selectedValue = val;
             selectedSnap.set(vm.id, vm.hasSnapshots ? val : 'current');
             document.getElementById('snapshot-warn').textContent = '';
-            renderVmTable();
+            renderMachines();
         };
         var text = document.createElement('span');
         text.className = 'snapshot-name';
@@ -1731,7 +2741,11 @@ function deleteSnapshot() {
 
 function onStartVm(idx) {
     var vm = vms[idx];
-    if (!vm || vm.running || vm.buildingVhdx) return;
+    if (!canStartVm(vm) || (gridMode && vm.isTemplate)) return;
+    if (expandedVm) {
+        expandedVm = null;
+        renderMachines();
+    }
     var id = vm.id;
     var p = parseSnapValue(selectedSnap.get(id) || 'current');
     if ((p.snapIndex >= 0 || p.snapIndex === -2) && p.branchIndex < 0) {
@@ -1740,16 +2754,15 @@ function onStartVm(idx) {
         var now = new Date();
         var pad = function(n) { return n < 10 ? '0' + n : '' + n; };
         var defaultName = now.getFullYear() + '-' + pad(now.getMonth()+1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
-        showModal('New Branch', 'A new branch will be created from ' + parentName + '. Branches are independent working copies \u2014 changes in one branch don\u2019t affect others or modify the base snapshot.', 'Boot', {
+        return showModal(startingSelection ? 'New Branch for ' + vm.name : 'New Branch', 'A new branch will be created from ' + parentName + '. Branches are independent working copies \u2014 changes in one branch don\u2019t affect others or modify the base snapshot.', 'Boot', {
             confirmClass: 'primary', input: { label: 'Branch name:', value: defaultName }
         }).then(function(result) {
             if (result === false) return;
             var currentIdx = vmIndexById(id);
             var current = vms[currentIdx];
-            if (!current || current.running || current.buildingVhdx) return;
+            if (!canStartVm(current)) return;
             if (tree !== snapshotTreeSignature(current)) {
-                showModal('Snapshots Changed', 'Select the disk again before starting the VM.', 'OK', { confirmClass: 'primary' });
-                return;
+                return showModal('Snapshots Changed', 'Select the disk again before starting the VM.', 'OK', { confirmClass: 'primary' });
             }
             selectedSnap.delete(id);
             sendCmd('startVm', { vmId: current.id, snapIndex: p.snapIndex, branchIndex: p.branchIndex, branchName: result });
@@ -1757,17 +2770,6 @@ function onStartVm(idx) {
     } else {
         sendCmd('startVm', { vmId: vms[idx].id, snapIndex: p.snapIndex, branchIndex: p.branchIndex });
     }
-}
-
-/* ---- Log ---- */
-
-function appendLog(msg) {
-    var panel = document.getElementById('log-panel');
-    var div = document.createElement('div');
-    div.className = 'log-line';
-    div.textContent = msg;
-    panel.appendChild(div);
-    panel.scrollTop = panel.scrollHeight;
 }
 
 /* ---- Prerequisite check ---- */
@@ -1835,6 +2837,7 @@ function showModal(title, message, confirmText, opts) {
     var previousFocus = document.activeElement;
     document.getElementById('modal-title').textContent = title;
     document.getElementById('modal-message').textContent = message;
+    document.getElementById('modal-cancel-btn').textContent = (opts && opts.cancelText) || 'Cancel';
     var confirmBtn = document.getElementById('modal-confirm-btn');
     confirmBtn.textContent = confirmText || 'Confirm';
     confirmBtn.className = (opts && opts.confirmClass) || 'danger';
@@ -1861,12 +2864,32 @@ function showModal(title, message, confirmText, opts) {
     if (!(opts && opts.input)) confirmBtn.focus();
 
     return new Promise(function(resolve) {
-        pendingConfirm = { resolve: resolve, hasInput: !!(opts && opts.input), previousFocus: previousFocus };
+        pendingConfirm = {
+            resolve: resolve, hasInput: !!(opts && opts.input), previousFocus: previousFocus,
+            action: opts && opts.action, progressText: opts && opts.progressText
+        };
     });
 }
 
-function modalResolve(result) {
+async function modalResolve(result) {
+    if (pendingConfirm && pendingConfirm.working) return;
+    var progress = document.getElementById('modal-progress');
+    var cancelBtn = document.getElementById('modal-cancel-btn');
+    var confirmBtn = document.getElementById('modal-confirm-btn');
+    if (result === true && pendingConfirm && pendingConfirm.action) {
+        pendingConfirm.working = true;
+        cancelBtn.disabled = true;
+        confirmBtn.disabled = true;
+        document.getElementById('modal-progress-text').textContent = pendingConfirm.progressText;
+        progress.hidden = false;
+        progress.focus();
+        result = await pendingConfirm.action();
+    }
     document.getElementById('modal-overlay').classList.remove('active');
+    progress.hidden = true;
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = 'Cancel';
+    confirmBtn.disabled = false;
     if (pendingConfirm) {
         if (pendingConfirm.previousFocus && pendingConfirm.previousFocus.isConnected) {
             pendingConfirm.previousFocus.focus();
@@ -1886,31 +2909,37 @@ function modalResolve(result) {
 
 /* ---- Minimum size reporting ---- */
 
+const fittedDialogs = ':is(#mcp-overlay, #create-vm-overlay)';
+let lastDialogHeight = 0;
+const dialogSizer = new ResizeObserver(() => {
+    const dialog = document.querySelector(fittedDialogs + '.active .modal');
+    const body = dialog?.querySelector('.modal-form-body');
+    const height = dialog ? dialog.offsetHeight + body.scrollHeight - body.clientHeight + 34 : 0;
+    if (height === lastDialogHeight) return;
+    lastDialogHeight = height;
+    sendCmd('setMinSize', {dialogHeight: height});
+});
+document.querySelectorAll(fittedDialogs + ' .modal-form-body > *').forEach(el => dialogSizer.observe(el));
+
 function reportMinSize() {
-    var minW = 0;
-
-    /* Measure <table> elements directly — they always report true natural width */
-    var tables = document.querySelectorAll('table');
-    tables.forEach(function(t) {
-        if (t.scrollWidth > minW) minW = t.scrollWidth;
-    });
-
-    /* Add wrapper border (2px) + body padding (24px) */
-    minW += 28;
-
-    /* Height: sum of all sections at minimum height (log just needs ~100px) */
-    var minH = 0;
-    var sections = document.querySelectorAll('section');
-    sections.forEach(function(s, i) {
-        if (i < sections.length - 1) {
-            minH += s.scrollHeight + 12;
-        } else {
-            minH += 100;
+    if (gridMode) return;
+    const header = document.querySelector('.library-bar').offsetHeight +
+        document.querySelector('.vm-columns').offsetHeight + (hostBridge.isMac ? 8 : 0);
+    const tenth = grid.childElementCount > 10 && grid.children[9];
+    let height = header + (tenth ? tenth.offsetTop + tenth.offsetHeight : grid.offsetHeight);
+    let maxHeight = tenth ? header + grid.offsetHeight : 0;
+    if (hostBridge.isWebView2) {
+        if (!grid.childElementCount) height = 240;
+        if (gridLaunch.matches(':popover-open')) height = Math.max(height, 240);
+        if (document.querySelector('.modal-overlay.active:not(#mcp-overlay, #create-vm-overlay)')) {
+            height = Math.max(height, 460);
+            maxHeight = 0;
         }
-    });
-    minH += 16;
-
-    sendCmd('setMinSize', { width: minW, height: minH });
+    }
+    if (height === lastRowsHeight && maxHeight === lastMaxRowsHeight) return;
+    lastRowsHeight = height;
+    lastMaxRowsHeight = maxHeight;
+    sendCmd('setMinSize', {rowsHeight: height, maxRowsHeight: maxHeight});
 }
 
 /* ---- Init ---- */

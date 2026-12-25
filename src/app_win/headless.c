@@ -14,14 +14,17 @@
 #include <stdarg.h>
 
 #include "headless.h"
+#include "hcn_network.h"
 #include "ui.h"
 #include "asb_events.h"
 #include "asb_core.h"          /* full API incl. internal VmInstance */
 #include "webview2_bridge.h"   /* json_get_string/int/bool for request bodies */
 #include "prereq.h"            /* prereq_check_all -> VirtualMachinePlatform check */
 #include "vm_display_idd.h"    /* IDD display window, opened on demand via the API */
+#include "agent_version.h"
 #include "headless_vm.h"
 #include "headless_ssh.h"
+#include "file_transfer.h"
 #include <wincodec.h>
 #include <wincrypt.h>
 #include <string.h>
@@ -48,7 +51,6 @@
 #define ASB_VERSION_SHORT 0.0.0
 #endif
 #define ASB_PRODUCT_VER  ASB_VER_STR(ASB_VERSION_SHORT)
-#define DEFAULT_PORT     8787
 
 /* forward decls (used by the event callbacks defined below) */
 static void broadcast_event(const char *json);
@@ -67,10 +69,11 @@ static volatile LONG      g_stop_all = 0;      /* signals SSE threads to exit */
 static HWND g_gui_hwnd;
 static DWORD g_gui_thread;
 static HANDLE g_server_thread;
+static volatile LONG g_server_done;
 static unsigned g_api_subscription;
 static BOOL g_api_initialized;
 static LONG g_sse_count;
-static LONG g_headless_count;
+static LONG g_headless_count,g_ssh_read_count;
 static LONG g_mcp_count;
 static AsbMcp *g_mcp;
 static HINSTANCE g_hinst;   /* captured in run_headless; passed to vm_display_idd */
@@ -103,14 +106,28 @@ static BOOL display_is_open(UINT64 vm_id)
     DisplayEntry *e = display_find(vm_id);
     return e && e->disp && vm_display_idd_is_open(e->disp);
 }
+static BOOL display_is_fullscreen(UINT64 vm_id)
+{
+    if (g_gui_hwnd) return ui_display_is_fullscreen(vm_id);
+    DisplayEntry *e=display_find(vm_id);
+    return e && vm_display_idd_is_fullscreen(e->disp);
+}
+static BOOL display_set_fullscreen(UINT64 vm_id,BOOL enabled)
+{
+    if (g_gui_hwnd) return ui_display_set_fullscreen(vm_id,enabled);
+    DisplayEntry *e=display_find(vm_id);
+    return e && vm_display_idd_set_fullscreen(e->disp,enabled);
+}
 /* If the user closed the window (X), vm_display_idd has already stopped its threads
    and freed the vsock frame connection (WM_CLOSE handler); drop our now-dead handle
    so the slot frees. Called before acting on any display request. */
-static void display_reap_stale(UINT64 vm_id)
+static BOOL display_reap_stale(UINT64 vm_id, DWORD timeout)
 {
     DisplayEntry *e = display_find(vm_id);
-    if (e && e->disp && !vm_display_idd_is_active(e->disp))
-        display_drop(e);
+    if (!e) return TRUE;
+    if (!vm_display_idd_wait_closed(e->disp, timeout)) return FALSE;
+    display_drop(e);
+    return TRUE;
 }
 /* A-gate: can this process put a window on a visible desktop? FALSE in a service /
    non-interactive session, so we refuse instead of spawning an invisible window. */
@@ -260,11 +277,15 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
 {
     wchar_t disk_directory[MAX_PATH];
     char id[ASB_VM_ID_TEXT_SIZE];
+    char version[ASB_AGENT_VERSION_TEXT_SIZE];
+    asb_agent_version_format((uint32_t)v->agent_version, version);
     asb_vm_id_format(v->unique_id, id);
     pos += sprintf_s(out + pos, cap - pos, "{\"id\":\"%s\",\"name\":", id);
     pos  = append_wstr(out, cap, pos, v->name);
     pos += sprintf_s(out + pos, cap - pos, ",\"osType\":");
-    pos  = append_wstr(out, cap, pos, v->os_type);
+    pos  = append_wstr(out, cap, pos, asb_api_guest_os_type(v->os_type));
+    pos += sprintf_s(out + pos, cap - pos, ",\"osName\":");
+    pos  = append_wstr(out, cap, pos, asb_api_guest_os_name(v->os_type));
     asb_vm_disk_directory((AsbVm)v, disk_directory, MAX_PATH);
     pos += sprintf_s(out + pos, cap - pos, ",\"diskDirectory\":");
     pos = append_wstr(out, cap, pos, disk_directory);
@@ -285,7 +306,11 @@ static int append_vm_json(char *out, int cap, int pos, VmInstance *v)
     pos = append_wstr(out, cap, pos, v->gpu_id);
     pos += sprintf_s(out + pos, cap - pos, ",\"gpuName\":");
     pos = append_wstr(out, cap, pos, v->gpu_name);
-    pos += sprintf_s(out + pos, cap - pos, "}");
+    pos += sprintf_s(out + pos, cap - pos, ",\"netAdapter\":");
+    pos = append_wstr(out, cap, pos, v->net_adapter);
+    pos += sprintf_s(out + pos, cap - pos, ",\"diskResizeSupported\":%s,\"fileTransferSupported\":%s,\"agentVersion\":\"%s\"}",
+        v->disk_resize_supported ? "true" : "false", asb_file_supported(v->unique_id) ? "true" : "false",
+        version[0] ? version : "unknown");
     return pos;
 }
 
@@ -298,11 +323,59 @@ static int append_template_json(char *out,int cap,int pos,AsbTemplateId id)
     pos+=sprintf_s(out+pos,cap-pos,"{\"id\":\"%s\",\"name\":",text);
     pos=append_wstr(out,cap,pos,index>=0?asb_template_name(index):builder->name);
     pos+=sprintf_s(out+pos,cap-pos,",\"osType\":");
-    pos=append_wstr(out,cap,pos,index>=0?asb_template_os_type(index):builder->os_type);
+    pos=append_wstr(out,cap,pos,asb_api_guest_os_type(index>=0?asb_template_os_type(index):builder->os_type));
+    pos+=sprintf_s(out+pos,cap-pos,",\"osName\":");
+    pos=append_wstr(out,cap,pos,asb_api_guest_os_name(index>=0?asb_template_os_type(index):builder->os_type));
     pos+=sprintf_s(out+pos,cap-pos,",\"hddGb\":%lu,\"ready\":%s,\"state\":\"%s\",\"building\":%s,\"progress\":%d}",
         index>=0?asb_template_hdd_gb(index):builder->hdd_gb,index>=0?"true":"false",
         index>=0?"ready":"building",index>=0?"false":"true",index>=0?100:builder->vhdx_progress);
     return pos;
+}
+
+typedef struct {
+    JsonBuilder *json;
+    wchar_t preferred[256];
+    int default_index;
+} NetworkAdapterJson;
+
+static void append_network_adapter(const wchar_t *name, int if_type, void *ctx)
+{
+    NetworkAdapterJson *adapters = ctx;
+    JsonBuilder *json = adapters->json;
+    (void)if_type;
+    if (json->cap - json->len <= wcslen(name) * 6 + 128) return;
+    if (json->count) jb_append(json, L",");
+    jb_append(json, L"\"");
+    jb_append_escaped(json, name);
+    jb_append(json, L"\"");
+    ++json->count;
+    if (CompareStringOrdinal(name, -1, adapters->preferred, -1, TRUE) == CSTR_EQUAL)
+        adapters->default_index = json->count;
+}
+
+static void append_external_switch(const wchar_t *name, const wchar_t *target, void *ctx)
+{
+    JsonBuilder *json = ctx;
+    if (json->cap - json->len <= wcslen(name) * 6 + wcslen(target) + 32) return;
+    if (json->count) jb_append(json, L",");
+    jb_object_begin(json);
+    jb_string(json, L"name", name);
+    jb_string(json, L"netAdapter", target);
+    jb_object_end(json);
+}
+
+void asb_api_append_network_choices(JsonBuilder *json)
+{
+    NetworkAdapterJson adapters = {0};
+    adapters.json = json;
+    hcn_default_adapter_name(adapters.preferred, ARRAYSIZE(adapters.preferred));
+    jb_array_begin(json, L"adapters");
+    hcn_enum_adapters(append_network_adapter, &adapters);
+    jb_array_end(json);
+    jb_int(json, L"defaultAdapter", adapters.default_index);
+    jb_array_begin(json, L"externalSwitches");
+    hcn_enum_external_switches(append_external_switch, json);
+    jb_array_end(json);
 }
 
 static int build_host_info(char *buf, int cap)
@@ -341,8 +414,15 @@ static int build_host_info(char *buf, int cap)
         pos = append_wstr(buf, cap, pos, gpus->gpus[i].location);
         pos += sprintf_s(buf + pos, cap - pos, "}");
     }
-    pos += sprintf_s(buf + pos, cap - pos, "]}");
-    return pos;
+    pos += sprintf_s(buf + pos, cap - pos, "]");
+    wchar_t choices[32768];
+    JsonBuilder json;
+    jb_init(&json, choices, ARRAYSIZE(choices));
+    json.count = 1;
+    asb_api_append_network_choices(&json);
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, choices, -1, buf + pos, cap - pos - 1, NULL, NULL);
+    if (bytes) pos += bytes - 1;
+    return pos + sprintf_s(buf + pos, cap - pos, "}");
 }
 
 /* ---- HTTP helpers ---- */
@@ -679,6 +759,15 @@ static char *status_json(const AsbHeadlessTarget *target,const AsbInputStatus *s
     jb_bool(&b,L"agent_finished",!!(s->flags&ASB_STATUS_AGENT_FINISHED));
     jb_bool(&b,L"agent_cancelled",!!(s->flags&ASB_STATUS_AGENT_CANCELLED));
     jb_bool(&b,L"revoked",!!(s->flags&ASB_STATUS_USER_PAUSED));
+    jb_int(&b,L"gamepadVersion",s->gamepads.version);
+    jb_int(&b,L"gamepadError",asb_gamepad_error(&s->gamepads));
+    char pads[INPUT_PAD_SLOTS*256];
+    if (!asb_api_gamepads_json(&s->gamepads,pads,sizeof(pads))) return NULL;
+    wchar_t *array=api_json_wide(pads);
+    if (!array) return NULL;
+    jb_append(&b,L",\"gamepads\":");
+    jb_append(&b,array);
+    free(array);
     jb_bool(&b,L"viewer_open",presence.open);jb_bool(&b,L"viewer_focused",presence.focused);
     if (!(s->flags&ASB_STATUS_AGENT_FINISHED)) {
         jb_string(&b,L"identity",s->identity);jb_string(&b,L"vendor",s->vendor);
@@ -716,7 +805,10 @@ static DWORD ssh_operation(const AsbHeadlessTarget *target,const wchar_t *operat
         if (!command) return ERROR_NOT_ENOUGH_MEMORY;
         int field=api_json_field(json,0,L"command");
         if (field!=-1 && !api_json_string(json,field,command,16385)) error=ERROR_INVALID_PARAMETER;
-        if (!error) error=asb_ssh_open(target,command,&session);
+        BOOL pty=FALSE;
+        field=api_json_field(json,0,L"pty");
+        if (field!=-1 && !api_json_bool(json,field,&pty)) error=ERROR_INVALID_PARAMETER;
+        if (!error) error=asb_ssh_open_ex(target,command,pty,&session);
         free(command);
     } else if (!wcscmp(operation,L"ssh_close")) error=asb_ssh_close(target->id,session);
     else if (!wcscmp(operation,L"ssh_read")) {
@@ -801,9 +893,9 @@ static BOOL integer(const ApiJson *json,int object,const wchar_t *key,int *value
     return api_json_int(json,token,value);
 }
 
-static DWORD parse_actions(const ApiJson *json,Action actions[128],int *count)
+static DWORD parse_actions(const ApiJson *json,Action actions[128],int *count,BOOL allow_unicode)
 {
-    DWORD error=asb_api_parse_input(json,actions,count);
+    DWORD error=asb_api_parse_input(json,actions,count,allow_unicode);
     if (error) return error;
     for (int i=0;i<*count;++i) if (actions[i].type==ASB_API_TEXT)
         for (const wchar_t *p=actions[i].text;*p;++p)
@@ -835,7 +927,7 @@ static DWORD text_key(AsbInputSession *session,UINT32 lease,wchar_t character)
     return error;
 }
 
-typedef struct { AsbInputSession *session;UINT32 lease; } InputExecution;
+typedef struct { AsbInputSession *session;UINT32 lease,devices; } InputExecution;
 
 static uint32_t input_execute_send(void *context,const InputPacket *packet)
 {
@@ -847,21 +939,22 @@ static uint32_t input_execute_text(void *context,uint32_t scalar)
     InputExecution *e=context;return text_key(e->session,e->lease,(wchar_t)scalar);
 }
 
-static uint32_t input_execute_barrier(void *context)
+static uint32_t input_execute_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,10000);
+    InputExecution *e=context;return asb_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
 }
 
 static void input_execute_sleep(unsigned milliseconds) { Sleep(milliseconds); }
 
-static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease)
+static DWORD perform(AsbInputSession *session,const Action *actions,int count,UINT32 lease,BOOL session_unicode)
 {
-    DWORD error=asb_input_begin_batch(session);
+    UINT32 devices=asb_api_input_devices(actions,count);
+    DWORD error=asb_input_begin_batch(session,lease,devices);
     if (error) return error;
-    InputExecution context={session,lease};
-    AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep};
+    InputExecution context={session,lease,devices};
+    AsbApiInputOps ops={input_execute_send,input_execute_text,input_execute_barrier,input_execute_sleep,session_unicode};
     error=asb_api_perform_input(actions,count,&context,&ops);
-    asb_input_end_batch(session);return error;
+    asb_input_end_batch(session,devices);return error;
 }
 
 static DWORD png(const AsbCapture *capture,char **encoded)
@@ -910,12 +1003,21 @@ static DWORD png(const AsbCapture *capture,char **encoded)
 static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *operation,const wchar_t *body,HeadlessResult *result)
 {
     *result=(HeadlessResult){200,NULL};
-    ApiJson json;ApiJsonToken *tokens=calloc(4096,sizeof(*tokens));
+    if (!wcsncmp(operation,L"file_",5)) {
+        char *json=NULL;DWORD error=asb_file_execute_json(target,operation,body,target->transfer_id,&json);
+        if (error) { result->status=(USHORT)asb_file_http_status(error);result->json=asb_api_error_json(asb_file_http_error_code(error),asb_file_error(error)); }
+        else {
+            result->status=!wcscmp(operation,L"file_transfer_start") || !wcscmp(operation,L"file_transfer_batch")?202:200;
+            result->json=json?_strdup(json):NULL;if (!result->json) fail(result,ERROR_NOT_ENOUGH_MEMORY,0);
+        }
+        asb_file_free(json);return;
+    }
+    ApiJson json;ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));
     Action actions[128]={0};int count=0,timeout=5000;
     AsbInputStatus context={0},status={0};
     DWORD error=0;AsbInputSession *session=NULL;
     if (!tokens) { fail(result,ERROR_NOT_ENOUGH_MEMORY,0);return; }
-    if (!api_json_parse(&json,body,tokens,4096) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
+    if (!api_json_parse(&json,body,tokens,ASB_API_JSON_TOKENS) || tokens[0].type!=API_JSON_OBJECT) { error=ERROR_INVALID_PARAMETER;goto done; }
     if (!wcsncmp(operation,L"ssh_",4)) { error=ssh_operation(target,operation,&json,result);goto done; }
     if (!wcscmp(operation,L"screenshot")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,5000,FALSE) || timeout<1 || timeout>10000) { error=ERROR_INVALID_PARAMETER;goto done; }
@@ -925,12 +1027,13 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
         if (!error) {
             char *image=NULL;error=png(&capture,&image);
             if (!error) {
-                char id[ASB_VM_ID_TEXT_SIZE],meta[1024],name[1024],os[128];
+                char id[ASB_VM_ID_TEXT_SIZE],meta[1024],name[1024],os[128],os_name[128];
                 asb_vm_id_format(target->id,id);
                 WideCharToMultiByte(CP_UTF8,0,target->name,-1,name,sizeof(name),NULL,NULL);
-                WideCharToMultiByte(CP_UTF8,0,target->os_type,-1,os,sizeof(os),NULL,NULL);
-                sprintf_s(meta,sizeof(meta),"{\"vmId\":\"%s\",\"vm\":\"%s\",\"osType\":\"%s\",\"width\":%u,\"height\":%u,\"stride\":%u,\"frameSeq\":%llu,\"gpuSharingActive\":%s,\"elapsedMs\":%llu}",
-                    id,name,os,capture.header.width,capture.header.height,capture.header.stride,capture.header.frame_seq,capture.header.flags&ASB_SCREENSHOT_GPU_SHARED?"true":"false",GetTickCount64()-start);
+                WideCharToMultiByte(CP_UTF8,0,asb_api_guest_os_type(target->os_type),-1,os,sizeof(os),NULL,NULL);
+                WideCharToMultiByte(CP_UTF8,0,asb_api_guest_os_name(target->os_type),-1,os_name,sizeof(os_name),NULL,NULL);
+                sprintf_s(meta,sizeof(meta),"{\"vmId\":\"%s\",\"vm\":\"%s\",\"osType\":\"%s\",\"osName\":\"%s\",\"width\":%u,\"height\":%u,\"stride\":%u,\"frameSeq\":%llu,\"gpuSharingActive\":%s,\"elapsedMs\":%llu}",
+                    id,name,os,os_name,capture.header.width,capture.header.height,capture.header.stride,capture.header.frame_seq,capture.header.flags&ASB_SCREENSHOT_GPU_SHARED?"true":"false",GetTickCount64()-start);
                 size_t size=strlen(image)+strlen(meta)+100;
                 result->json=malloc(size);
                 if (!result->json) error=ERROR_NOT_ENOUGH_MEMORY;
@@ -939,15 +1042,6 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
             free(image);asb_capture_free(&capture);
         }
         goto done;
-    }
-    if (!wcscmp(operation,L"input")) {
-        error=parse_actions(&json,actions,&count);
-        if (error) goto done;
-        for (int i=0;i<count;++i)
-            if (actions[i].type==INPUT_UNICODE &&
-                _wcsicmp(target->os_type,L"Windows") && _wcsicmp(target->os_type,L"macOS")) {
-                error=ERROR_CALL_NOT_IMPLEMENTED;goto done;
-            }
     }
     if (!wcscmp(operation,L"request_control") &&
         (!label(&json,L"identity",context.identity,ARRAYSIZE(context.identity),80) ||
@@ -960,8 +1054,13 @@ static void headless_execute(const AsbHeadlessTarget *target,const wchar_t *oper
     else if (!wcscmp(operation,L"finish")) error=asb_input_control(session,ASB_INPUT_AGENT_END,0);
     else if (!wcscmp(operation,L"input")) {
         asb_input_status(session,&status);
-        error=status.flags&ASB_STATUS_AGENT_CANCELLED?ERROR_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ERROR_ACCESS_DENIED:perform(session,actions,count,status.generation);
+        if (status.flags&ASB_STATUS_AGENT_CANCELLED) error=ERROR_CANCELLED;
+        else if (!(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)) error=ERROR_ACCESS_DENIED;
+        else {
+            error=parse_actions(&json,actions,&count,
+                status.keyboard_version>=INPUT_KEYBOARD_UNICODE_VERSION || !_wcsicmp(target->os_type,L"Windows"));
+            if (!error) error=perform(session,actions,count,status.generation,!_wcsicmp(target->os_type,L"Linux"));
+        }
     } else if (!wcscmp(operation,L"wait_control")) {
         if (!integer(&json,0,L"timeoutMs",&timeout,30000,FALSE) || timeout<1 || timeout>60000) { error=ERROR_INVALID_PARAMETER;goto done; }
         ULONGLONG until=GetTickCount64()+timeout;
@@ -993,6 +1092,7 @@ typedef struct {
     HTTP_REQUEST_ID request;
     AsbHeadlessTarget target;
     const wchar_t *operation;
+    LONG *count;
     wchar_t body[65536];
 } AutomationCall;
 
@@ -1002,9 +1102,10 @@ static DWORD WINAPI headless_http_thread(void *context)
     HeadlessResult result;
     headless_execute(&call->target,call->operation,call->body,&result);
     send_json(call->request,result.status,"Automation Result",result.json?result.json:"{}");
-    free(result.json);free(call);
+    free(result.json);
     EnterCriticalSection(&g_ev_cs);
-    --g_headless_count;
+    --*call->count;
+    free(call);
     WakeAllConditionVariable(&g_ev_cv);
     LeaveCriticalSection(&g_ev_cs);
     return 0;
@@ -1012,7 +1113,8 @@ static DWORD WINAPI headless_http_thread(void *context)
 
 static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *operation,UINT64 session_id)
 {
-    if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status")) {
+    if ((!vm->running || vm->shutdown_requested) && wcscmp(operation,L"input_status") &&
+        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel")) {
         send_err(request->RequestId,409,"Conflict","not_running","VM is not running.");return;
     }
     AutomationCall *call=calloc(1,sizeof(*call));
@@ -1027,18 +1129,21 @@ static void defer_headless(PHTTP_REQUEST request,VmInstance *vm,const wchar_t *o
     wcscpy_s(call->target.user,ARRAYSIZE(call->target.user),vm->admin_user);
     call->target.ssh_port=vm->ssh_port;
     call->target.ssh_session=session_id;
+    call->target.transfer_id=session_id;
     call->request=request->RequestId;call->operation=operation;
     EnterCriticalSection(&g_ev_cs);
-    if (g_headless_count>=8) {
+    BOOL reading=!wcscmp(operation,L"ssh_read");
+    call->count=reading?&g_ssh_read_count:&g_headless_count;
+    if (*call->count>=(reading?ASB_MAX_SSH_SESSIONS:8)) {
         LeaveCriticalSection(&g_ev_cs);free(call);
         send_err(request->RequestId,503,"Service Unavailable","busy","Too many active headless requests.");return;
     }
-    ++g_headless_count;
+    ++*call->count;
     LeaveCriticalSection(&g_ev_cs);
     HANDLE thread=CreateThread(NULL,0,headless_http_thread,call,CREATE_SUSPENDED,NULL);
     if (!thread) {
+        EnterCriticalSection(&g_ev_cs);--*call->count;LeaveCriticalSection(&g_ev_cs);
         free(call);
-        EnterCriticalSection(&g_ev_cs);--g_headless_count;LeaveCriticalSection(&g_ev_cs);
         send_err(request->RequestId,500,"Internal Server Error","thread","Worker creation failed.");return;
     }
     if (asb_api_busy()) g_gui_call->deferred=TRUE;
@@ -1158,7 +1263,7 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
 
     is_linux = (_wcsicmp(os, L"Linux") == 0);
     is_win   = (_wcsicmp(os, L"Windows") == 0);
-    if (!is_linux && !is_win) return "Only Windows and Linux guests are supported on a Windows host.";
+    if (!is_linux && !is_win) return "Only Windows 11 and Ubuntu 26.04 LTS guests are supported on a Windows host.";
     from_template = (tpl && tpl[0] != L'\0');
 
     /* name / hostname */
@@ -1190,13 +1295,9 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
     if (is_template && from_template)        return "Cannot create a template from another template.";
     if (is_template && !is_win)              return "Templates are only supported for Windows.";
 
-    /* numeric ranges (HTML: ram>=512 step2, hdd>=1, cpu>=1; enums). 0 = unset
-       -> the core fills a default, so only check explicitly-provided values. */
-    if (ram_mb != 0) {
-        if (ram_mb < 512)    return "RAM must be at least 512 MB.";
-        if (ram_mb % 2 != 0) return "RAM must be 2 MB-aligned (an even number of MB).";
-    }
-    if (hdd_gb != 0 && hdd_gb < 1)       return "Disk size must be at least 1 GB.";
+    const char *resource_error=ram_mb?asb_api_validate_ram_mb(ram_mb):NULL;
+    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
+    if (resource_error) return resource_error;
     if (cpu_cores != 0 && cpu_cores < 1) return "CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return "gpuMode must be 0 (None) or 1 (Default GPU).";
     if (net_mode < 0 || net_mode > 3)    return "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal).";
@@ -1207,6 +1308,100 @@ static const char *validate_create(const wchar_t *name, const wchar_t *os,
 static BOOL validate_body(const wchar_t *body)
 {
     return asb_api_validate_body(body);
+}
+
+typedef struct {
+    HostMonitorVisitor visit;
+    void *context;
+    DISPLAYCONFIG_PATH_INFO *paths;
+    UINT32 count;
+    const wchar_t *requested;
+    HMONITOR target;
+} HostMonitors;
+
+static BOOL CALLBACK collect_monitor(HMONITOR monitor,HDC dc,LPRECT rect,LPARAM data)
+{
+    HostMonitors *list=(HostMonitors *)data;
+    MONITORINFOEXW info={sizeof(info)};
+    (void)dc;
+    (void)rect;
+    if (!GetMonitorInfoW(monitor,(MONITORINFO *)&info)) return TRUE;
+    if (list->requested) {
+        if (!wcscmp(list->requested,info.szDevice)) list->target=monitor;
+        return TRUE;
+    }
+    DISPLAYCONFIG_TARGET_DEVICE_NAME target={0};
+    for (UINT32 i=0;i<list->count;++i) {
+        const DISPLAYCONFIG_PATH_INFO *path=&list->paths[i];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source={0};
+        source.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size=sizeof(source);
+        source.header.adapterId=path->sourceInfo.adapterId;
+        source.header.id=path->sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header)!=ERROR_SUCCESS ||
+            wcscmp(source.viewGdiDeviceName,info.szDevice)) continue;
+        target.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size=sizeof(target);
+        target.header.adapterId=path->targetInfo.adapterId;
+        target.header.id=path->targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&target.header)==ERROR_SUCCESS && target.monitorFriendlyDeviceName[0]) break;
+        target.monitorFriendlyDeviceName[0]=0;
+    }
+    const wchar_t *label=target.monitorFriendlyDeviceName[0]?target.monitorFriendlyDeviceName:info.szDevice;
+    list->visit(list->context,monitor,&info,label);
+    return TRUE;
+}
+
+BOOL asb_enum_host_monitors(HostMonitorVisitor visit, void *context)
+{
+    HostMonitors list={0};
+    list.visit=visit;
+    list.context=context;
+    UINT32 paths=0,modes=0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&paths,&modes)==ERROR_SUCCESS) {
+        list.paths=calloc(paths,sizeof(*list.paths));
+        DISPLAYCONFIG_MODE_INFO *config=calloc(modes,sizeof(*config));
+        if (list.paths && config && QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&paths,list.paths,&modes,config,NULL)==ERROR_SUCCESS)
+            list.count=paths;
+        free(config);
+    }
+    BOOL ok=EnumDisplayMonitors(NULL,NULL,collect_monitor,(LPARAM)&list);
+    free(list.paths);
+    return ok;
+}
+
+static void append_monitor_json(void *context,HMONITOR monitor,const MONITORINFOEXW *info,const wchar_t *label)
+{
+    ApiJsonBuffer *json=context;
+    char *id=api_json_narrow(info->szDevice,wcslen(info->szDevice)),*name=api_json_narrow(label,wcslen(label));
+    if (!id || !name) json->failed=1;
+    else {
+        RECT r=info->rcMonitor;
+        char bounds[192];
+        sprintf_s(bounds,sizeof(bounds),",\"primary\":%s,\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld,\"gridFullscreen\":%s}",
+            (info->dwFlags & MONITORINFOF_PRIMARY)?"true":"false",r.left,r.top,r.right-r.left,r.bottom-r.top,
+            ui_grid_monitor()==monitor?"true":"false");
+        if (json->length) api_json_text(json,",");
+        api_json_text(json,"{\"id\":");api_json_quote(json,id);
+        api_json_text(json,",\"name\":");api_json_quote(json,name);
+        api_json_text(json,bounds);
+    }
+    free(id);free(name);
+}
+
+HMONITOR asb_find_host_monitor(const wchar_t *id)
+{
+    HostMonitors list={0};
+    list.requested=id;
+    EnumDisplayMonitors(NULL,NULL,collect_monitor,(LPARAM)&list);
+    return list.target;
+}
+
+char *asb_host_monitor_entries(void)
+{
+    ApiJsonBuffer json={0};
+    if (!asb_enum_host_monitors(append_monitor_json,&json)) json.failed=1;
+    return api_json_finish(&json);
 }
 
 /* ---- Request dispatch. Returns 1 if the daemon should stop. ---- */
@@ -1256,6 +1451,80 @@ static int handle_request(PHTTP_REQUEST req)
             }
         }
         return 0;   /* response owned by the SSE thread */
+    }
+
+    BOOL windowed_grid=verb==HttpVerbPOST && !wcscmp(path,L"/v1/host/grid/window");
+    BOOL grid_route=windowed_grid || !wcscmp(path,L"/v1/host/grid");
+    if ((verb==HttpVerbGET && !wcscmp(path,L"/v1/host/monitors")) ||
+        (grid_route && (verb==HttpVerbPOST || verb==HttpVerbGET || verb==HttpVerbPUT || verb==HttpVerbDELETE))) {
+        if (!g_gui_hwnd) {
+            send_err(req->RequestId,501,"Not Implemented","not_supported","Swarm Manager requires the App Sandbox desktop app.");
+            return 0;
+        }
+        if (grid_route && verb!=HttpVerbPOST) {
+            const wchar_t *state=ui_grid_status();
+            if (verb==HttpVerbGET) {
+                char *json=state?api_json_narrow(state,wcslen(state)):NULL;
+                send_json(req->RequestId,200,"OK",json?json:"{\"active\":false}");
+                free(json);
+                return 0;
+            }
+            if (!state) {
+                send_err(req->RequestId,409,"Conflict","conflict","Open Swarm Manager with grid_open or grid_fullscreen before configuring it.");
+                return 0;
+            }
+            if (verb==HttpVerbPUT) {
+                const wchar_t *settings=request_body();
+                if (!asb_api_validate_grid(settings,state)) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","Specify Swarm Manager settings, a percentage in steps of 5 and unique IDs from grid_status.");
+                    return 0;
+                }
+                size_t capacity=wcslen(settings)+64;
+                wchar_t *message=calloc(capacity,sizeof(*message));
+                if (!message) {
+                    send_err(req->RequestId,500,"Internal Server Error","operation_failed","Cannot configure Swarm Manager.");
+                    return 0;
+                }
+                swprintf_s(message,capacity,L"{\"type\":\"gridConfigure\",\"settings\":%ls}",settings);
+                webview2_post(message);
+                free(message);
+            } else webview2_post(L"{\"type\":\"gridClose\"}");
+            send_json(req->RequestId,202,"Accepted","{\"accepted\":true}");
+            return 0;
+        }
+        if (verb==HttpVerbPOST) {
+            wchar_t id[CCHDEVICENAME];
+            if (!windowed_grid && !api_json_get_string(request_body(),L"monitorId",id,ARRAYSIZE(id))) {
+                send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid monitorId.");
+                return 0;
+            }
+            UINT64 expanded=0;
+            if (api_json_has_key(request_body(),L"expandedVmId")) {
+                wchar_t value[ASB_VM_ID_TEXT_SIZE];
+                BOOL valid=api_json_get_string(request_body(),L"expandedVmId",value,ARRAYSIZE(value));
+                if (valid && wcscmp(value,L"all")) {
+                    expanded=asb_vm_id_parse_w(value);
+                    VmInstance *vm=asb_find_vm_by_id(expanded);
+                    valid=vm && !vm->is_template && vm->running;
+                }
+                if (!valid) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","Specify a running VM id or all for expandedVmId.");
+                    return 0;
+                }
+            }
+            HMONITOR target=windowed_grid ? NULL : asb_find_host_monitor(id);
+            if (!windowed_grid && !target) send_err(req->RequestId,404,"Not Found","not_found","Monitor not found. Refresh host_monitors.");
+            else if (!ui_show_grid(target,expanded)) send_err(req->RequestId,409,"Conflict","conflict","Cannot place Swarm Manager now. Wait for the window transition and retry.");
+            else send_json(req->RequestId,202,"Accepted","{\"accepted\":true}");
+            return 0;
+        }
+        char *entries=asb_host_monitor_entries();
+        if (entries && strlen(entries)+32<sizeof(buf)) {
+            sprintf_s(buf,sizeof(buf),"{\"monitors\":[%s]}",entries);
+            send_json(req->RequestId,200,"OK",buf);
+        } else send_err(req->RequestId,500,"Internal Server Error","operation_failed","Cannot list monitors.");
+        free(entries);
+        return 0;
     }
 
     if (verb == HttpVerbGET && wcscmp(path, L"/v1/host") == 0) {
@@ -1316,6 +1585,11 @@ static int handle_request(PHTTP_REQUEST req)
         if (verb == HttpVerbPOST) {
             /* create */
             const wchar_t *body=request_body();
+            if (api_json_has_key(body, L"gpuMemoryMb")) {
+                send_err(req->RequestId, 501, "Not Implemented", "not_supported",
+                         "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
+                return 0;
+            }
             AsbVmConfig cfg; int iv; BOOL bv;
             wchar_t name[256]={0}, os[32]={0}, img[MAX_PATH]={0}, tpl[256]={0};
             wchar_t user[128]={0}, pass[256]={0}, adapter[256]={0};
@@ -1331,6 +1605,8 @@ static int handle_request(PHTTP_REQUEST req)
             cfg.network_mode=ASB_API_DEFAULT_NETWORK_MODE;
             api_json_get_string(body, L"name", name, 256);
             api_json_get_string(body, L"osType", os, 32);
+            const AsbApiGuestOs *guest=asb_api_guest_os(os);
+            if (guest) wcscpy_s(os,ARRAYSIZE(os),guest->backend);
             api_json_get_string(body, L"imagePath", img, MAX_PATH);
             api_json_get_string(body, L"templateName", tpl, 256);
             wchar_t template_id_text[ASB_TEMPLATE_ID_TEXT_SIZE]={0};
@@ -1367,7 +1643,13 @@ static int handle_request(PHTTP_REQUEST req)
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg", error);
                 return 0;
             }
-            api_json_get_string(body, L"netAdapter", adapter, 256);
+            if (api_json_has_key(body, L"netAdapter") &&
+                !api_json_get_string(body, L"netAdapter", adapter, ARRAYSIZE(adapter))) {
+                SecureZeroMemory(pass, sizeof(pass));
+                send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                         "netAdapter must be a valid string of at most 255 UTF-16 code units.");
+                return 0;
+            }
             if (!api_json_get_string(body, L"diskDirectory", disk_directory, MAX_PATH + 1) &&
                 api_json_has_key(body, L"diskDirectory")) {
                 send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
@@ -1519,8 +1801,15 @@ static int handle_request(PHTTP_REQUEST req)
             if (verb == HttpVerbPUT) {   /* edit (PUT instead of PATCH: PATCH isn't in the http.sys verb enum) */
                 const wchar_t *body=request_body();
                 wchar_t gpu_id[512] = {0};
-                int iv, gpu_mode = GPU_DEFAULT; BOOL has_gpu;
+                wchar_t adapter[256];
+                int iv, hdd_gb = 0, gpu_mode = GPU_DEFAULT, network_mode = inst->network_mode;
+                BOOL has_gpu, has_adapter, has_network_mode;
                 HRESULT hr = S_OK;
+                if (api_json_has_key(body, L"gpuMemoryMb")) {
+                    send_err(req->RequestId, 501, "Not Implemented", "not_supported",
+                             "Dedicated GPU memory selection is available for App Sandbox Metal GPU on macOS only.");
+                    return 0;
+                }
                 /* config is locked while building or running -- return a clean 409,
                    not the generic 500 that asb_vm_set_*'s E_ACCESSDENIED would
                    produce. The GUI likewise disables the edit control while a VM is
@@ -1532,6 +1821,11 @@ static int handle_request(PHTTP_REQUEST req)
                 }
                 if (inst->running) {
                     send_err(req->RequestId, 409, "Conflict", "vm_running", "cannot edit a running VM; stop it first");
+                    return 0;
+                }
+                if (!inst->install_complete) {
+                    send_err(req->RequestId, 409, "Conflict", "vm_install_incomplete",
+                             "Finish installing the VM before editing its configuration.");
                     return 0;
                 }
                 if (!validate_body(body)) {
@@ -1550,35 +1844,53 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                 }
-                /* name is the guest hostname -- fixed at create, NOT editable. */
-                if (!validate_body(body)) {
-                    send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid field types or JSON body.");return 0;
+                if (api_json_get_int(body,L"ramMb",&iv)) {
+                    const char *error=asb_api_validate_ram_mb(iv);
+                    if (error) { send_err(req->RequestId,400,"Bad Request","invalid_arg",error);return 0; }
                 }
-                if ((api_json_get_int(body,L"ramMb",&iv) && (iv<512 || iv%2)) ||
-                    (api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
-                    (api_json_get_int(body,L"networkMode",&iv) && (iv<0 || iv>3))) {
+                if (api_json_has_key(body, L"hddGb") &&
+                    (!api_json_get_int(body, L"hddGb", &hdd_gb) || hdd_gb < 1)) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","hddGb must be a positive whole number.");return 0;
+                }
+                has_adapter = api_json_has_key(body, L"netAdapter");
+                has_network_mode = api_json_get_int(body, L"networkMode", &network_mode);
+                if ((api_json_get_int(body,L"cpuCores",&iv) && iv<1) ||
+                    (has_network_mode && (network_mode < NET_NONE || network_mode > NET_INTERNAL))) {
                     send_err(req->RequestId,400,"Bad Request","invalid_arg","Invalid RAM, CPU, or network setting.");return 0;
                 }
-                if (api_json_get_int(body, L"ramMb", &iv)) {
-                    if (iv < 512 || iv % 2 != 0) { send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "RAM must be 2 MB-aligned and at least 512 MB"); return 0; }
-                    hr = asb_vm_set_ram(vm, (DWORD)iv);
+                if (has_adapter && (network_mode != NET_EXTERNAL ||
+                    !api_json_get_string(body, L"netAdapter", adapter, ARRAYSIZE(adapter)))) {
+                    send_err(req->RequestId,400,"Bad Request","invalid_arg","netAdapter requires External networking and a string of at most 255 UTF-16 code units.");return 0;
                 }
-                if (api_json_get_int(body, L"cpuCores", &iv)) {
-                    if (iv < 1) { send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "CPU cores must be at least 1"); return 0; }
-                    hr = asb_vm_set_cpu(vm, (DWORD)iv);
-                }
-                if (has_gpu) {
-                    hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
+                if (hdd_gb) {
+                    hr = asb_vm_set_disk_size(vm, (DWORD)hdd_gb);
+                    if (hr == E_INVALIDARG) {
+                        send_err(req->RequestId,400,"Bad Request","invalid_arg","hddGb must be no smaller than the current disk size.");return 0;
+                    }
+                    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_CAPABLE)) {
+                        send_err(req->RequestId,409,"Conflict","disk_resize_agent_unsupported",ASB_DISK_GROW_AGENT_ERROR);return 0;
+                    }
+                    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) {
+                        send_err(req->RequestId,409,"Conflict","disk_resize_unavailable","Disk growth requires a completed VM without snapshots or branches.");return 0;
+                    }
                     if (FAILED(hr)) {
                         send_hr(req->RequestId, "editVm", nu, vm_id, hr);
                         return 0;
                     }
                 }
-                if (api_json_get_int(body, L"networkMode", &iv)) {
-                    if (iv < 0 || iv > 3) { send_err(req->RequestId, 400, "Bad Request", "invalid_arg", "networkMode must be 0 (None), 1 (NAT), 2 (External), or 3 (Internal)"); return 0; }
-                    hr = asb_vm_set_network(vm, iv);
+                if (has_network_mode || has_adapter) {
+                    hr = asb_vm_set_network_selection(vm, network_mode, has_adapter ? adapter : NULL);
+                    if (FAILED(hr)) {
+                        send_hr(req->RequestId, "editVm", nu, vm_id, hr);
+                        return 0;
+                    }
                 }
-                asb_save();
+                if (api_json_get_int(body, L"ramMb", &iv))
+                    hr = asb_vm_set_ram(vm, (DWORD)iv);
+                if (SUCCEEDED(hr) && api_json_get_int(body, L"cpuCores", &iv))
+                    hr = asb_vm_set_cpu(vm, (DWORD)iv);
+                if (SUCCEEDED(hr) && has_gpu)
+                    hr = asb_vm_set_gpu_selection(vm, gpu_mode, gpu_id);
                 if (SUCCEEDED(hr)) {
                     append_vm_json(buf, sizeof(buf), 0, inst);
                     send_json(req->RequestId, 200, "OK", buf);
@@ -1613,10 +1925,13 @@ static int handle_request(PHTTP_REQUEST req)
             send_hr(req->RequestId, "start", nu, vm_id, hr);
             return 0;
         }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"shutdown") == 0)
-            { send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm)); return 0; }
-        if (verb == HttpVerbPOST && wcscmp(sub, L"stop") == 0)
-            { send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm)); return 0; }
+        if (verb == HttpVerbPOST && (!wcscmp(sub, L"shutdown") || !wcscmp(sub, L"stop"))) {
+            DisplayEntry *entry = display_find(vm_id);
+            if (entry) vm_display_idd_request_close(entry->disp);
+            if (!wcscmp(sub, L"shutdown")) send_hr(req->RequestId, "shutdown", nu, vm_id, asb_vm_shutdown(vm));
+            else send_hr(req->RequestId, "stop", nu, vm_id, asb_vm_stop(vm));
+            return 0;
+        }
         if (verb == HttpVerbPOST && wcscmp(sub, L"delete") == 0) {
             /* Refuse delete while the VHDX is building: the build worker holds the
                disk open, so removing the folder would orphan it. building_vhdx
@@ -1628,8 +1943,15 @@ static int handle_request(PHTTP_REQUEST req)
                          "wait for the build to finish, then delete");
                 return 0;
             }
-            if (dv && g_gui_hwnd) ui_display_close(dv->unique_id);
-            if (dv) display_drop(display_find(dv->unique_id));   /* close its display window first */
+            if (g_gui_hwnd) ui_display_close(vm_id);
+            else {
+                DisplayEntry *entry = display_find(vm_id);
+                if (entry) vm_display_idd_request_close(entry->disp);
+                if (!display_reap_stale(vm_id, 2000)) {
+                    send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is still closing.");
+                    return 0;
+                }
+            }
             send_hr(req->RequestId, "delete", nu, vm_id, asb_vm_delete(vm));
             return 0;
         }
@@ -1650,10 +1972,64 @@ static int handle_request(PHTTP_REQUEST req)
             return 0;
         }
 
+        if (wcscmp(sub, L"sas") == 0) {
+            if (verb != HttpVerbPOST) {
+                send_err(req->RequestId, 405, "Method Not Allowed", "method", "use POST to send Ctrl+Alt+Del");
+                return 0;
+            }
+            HRESULT result = asb_vm_send_sas(vm);
+            if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+                send_err(req->RequestId, 409, "Conflict", "not_supported", "the connected Windows guest does not support Ctrl+Alt+Del");
+            else if (FAILED(result))
+                send_err(req->RequestId, 409, "Conflict", "busy", "the guest agent is busy; retry shortly");
+            else send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true}");
+            return 0;
+        }
+
         if (wcscmp(sub, L"display") == 0) {
+            BOOL grid = g_gui_hwnd && ui_grid_active();
             VmInstance *v = asb_vm_instance(vm);
             if (!v) { send_err(req->RequestId, 404, "Not Found", "not_found", "no such VM"); return 0; }
-            display_reap_stale(v->unique_id);   /* drop a self-closed (X) display first */
+            if (verb == HttpVerbPUT) {
+                BOOL enabled = FALSE,fullscreen=FALSE,hdr=FALSE;
+                const wchar_t *body = request_body();
+                BOOL has_monitor=api_json_has_key(body,L"automaticallyDisableExtraDisplays");
+                BOOL has_fullscreen=api_json_has_key(body,L"fullscreen");
+                BOOL has_hdr=api_json_has_key(body,L"hdrEnabled");
+                const char *error = asb_api_validate_display_options(has_monitor,has_fullscreen,has_hdr);
+                if (error ||
+                    (has_hdr && !api_json_get_bool(body,L"hdrEnabled",&hdr)) ||
+                    (has_monitor && !api_json_get_bool(body,L"automaticallyDisableExtraDisplays",&enabled)) ||
+                    (has_fullscreen && !api_json_get_bool(body,L"fullscreen",&fullscreen))) {
+                    send_err(req->RequestId, 400, "Bad Request", "invalid_arg",
+                             error ? error : "display settings must be booleans");
+                    return 0;
+                }
+                if (has_fullscreen && !display_is_open(v->unique_id)) {
+                    send_err(req->RequestId,409,"Conflict","no_display","open the viewer before configuring fullscreen");
+                    return 0;
+                }
+                if (has_fullscreen && grid) {
+                    if (fullscreen) {
+                        send_err(req->RequestId, 409, "Conflict", "conflict", ASB_GRID_FULLSCREEN_CONFLICT);
+                        return 0;
+                    }
+                    has_fullscreen = FALSE;
+                }
+                HRESULT result = has_hdr ? asb_vm_set_display_hdr_enabled(vm, hdr) :
+                                 has_monitor ? asb_vm_set_display_monitor_enabled(vm, enabled) : S_OK;
+                if (result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))
+                    send_err(req->RequestId, 409, "Conflict", "not_supported",
+                             has_hdr ? "HDR control is unavailable for this guest display" :
+                                       "the connected Windows guest does not support watcher controls");
+                else if (FAILED(result))
+                    send_err(req->RequestId, 409, "Conflict", "busy", "the guest agent is busy; retry shortly");
+                else if (has_fullscreen && !display_set_fullscreen(v->unique_id,fullscreen))
+                    send_err(req->RequestId,409,"Conflict","display_not_ready","the viewer overlay is not ready");
+                else send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true}");
+                return 0;
+            }
+            display_reap_stale(v->unique_id, 0);   /* drop a self-closed (X) display first */
             if (verb == HttpVerbPOST) {
                 DisplayEntry *e;
                 if (!host_can_show_window()) {
@@ -1662,16 +2038,16 @@ static int handle_request(PHTTP_REQUEST req)
                              "(the daemon is in a non-interactive/service session)");
                     return 0;
                 }
-                if (!v->running) {
+                if (!v->running || v->shutdown_requested) {
                     send_err(req->RequestId, 409, "Conflict", "not_running",
-                             "VM is not running; start it before opening the display");
+                             "VM is stopped or shutting down.");
                     return 0;
                 }
                 /* Gate on display readiness -- a passive read of agent-online + the
                    agent's latched idd_status (display driver up). It never probes the
                    frame channel, so the check itself can't steal the single consumer
                    slot or blank the display the way a connect-test would. */
-                if (!asb_vm_idd_ready(vm)) {
+                if (!grid && !asb_vm_idd_ready(vm)) {
                     send_err(req->RequestId, 409, "Conflict", "display_not_ready",
                              "the VM's virtual display driver is not up yet; retry shortly");
                     return 0;
@@ -1679,10 +2055,16 @@ static int handle_request(PHTTP_REQUEST req)
                 if (g_gui_hwnd) {
                     if (!ui_display_open(v->unique_id))
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed", "failed to open display");
+                    else if (grid && !ui_display_is_open(v->unique_id))
+                        send_json(req->RequestId, 202, "Accepted", "{\"ok\":true,\"accepted\":true,\"displayOpen\":false}");
                     else send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":true}");
                     return 0;
                 }
                 e = display_find(v->unique_id);   /* present => still open (a closed one was reaped above) */
+                if (e && !vm_display_idd_is_active(e->disp)) {
+                    send_err(req->RequestId, 409, "Conflict", "not_ready", "The viewer is closing.");
+                    return 0;
+                }
                 if (e) {
                     vm_display_idd_focus(e->disp);            /* already open -> bring to front */
                 } else {
@@ -1693,7 +2075,7 @@ static int handle_request(PHTTP_REQUEST req)
                         return 0;
                     }
                     e = &g_displays[slot];
-                    e->disp = vm_display_idd_create(v, g_hinst, NULL);
+                    e->disp = vm_display_idd_create(v, g_hinst, NULL, NULL);
                     if (!e->disp) {
                         e->vm_id = 0;
                         send_err(req->RequestId, 500, "Internal Server Error", "display_failed",
@@ -1706,8 +2088,16 @@ static int handle_request(PHTTP_REQUEST req)
                 return 0;
             }
             if (verb == HttpVerbDELETE) {
+                if (grid) {
+                    send_json(req->RequestId,200,"OK",ui_display_is_open(v->unique_id) ?
+                        "{\"ok\":true,\"displayOpen\":true}" : "{\"ok\":true,\"displayOpen\":false}");
+                    return 0;
+                }
                 if (g_gui_hwnd) ui_display_close(v->unique_id);
-                else display_drop(display_find(v->unique_id));
+                else {
+                    DisplayEntry *entry = display_find(v->unique_id);
+                    if (entry) vm_display_idd_request_close(entry->disp);
+                }
                 send_json(req->RequestId, 200, "OK", "{\"ok\":true,\"displayOpen\":false}");
                 return 0;
             }
@@ -1716,16 +2106,21 @@ static int handle_request(PHTTP_REQUEST req)
                    asb_vm_idd_ready: running + agent-online + the agent's latched
                    idd_status flag, so a client can poll this on an interval (it disturbs
                    nothing) and POST to open once ready. */
-                char b[160];
+                char b[192];
                 BOOL open = display_is_open(v->unique_id);
                 BOOL ready = open || asb_vm_idd_ready(vm);
-                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s}",
-                          open ? "true" : "false", ready ? "true" : "false");
+                int monitor = asb_vm_display_monitor_state(vm);
+                int hdr = asb_vm_display_hdr_state(vm);
+                sprintf_s(b, sizeof(b), "{\"open\":%s,\"ready\":%s,\"automaticallyDisableExtraDisplays\":%s,\"hdrEnabled\":%s,\"sasSupported\":%s,\"fullscreen\":%s}",
+                          open ? "true" : "false", ready ? "true" : "false",
+                          monitor < 0 ? "null" : monitor ? "true" : "false",
+                          hdr < 0 ? "null" : hdr ? "true" : "false",
+                          asb_vm_sas_supported(vm) ? "true" : "false",display_is_fullscreen(v->unique_id)?"true":"false");
                 send_json(req->RequestId, 200, "OK", b);
                 return 0;
             }
             send_err(req->RequestId, 405, "Method Not Allowed", "method",
-                     "use GET to poll state, POST to open the display, DELETE to close it");
+                     "use GET to read state, PUT to configure the display, POST to open it, DELETE to close it");
             return 0;
         }
 
@@ -1928,8 +2323,8 @@ static BOOL write_discovery(int port)
                         user->User.Sid, NULL, dacl, NULL) != ERROR_SUCCESS) goto done;
     length = sprintf_s(json, sizeof(json),
         "{\"endpoint\":\"http://127.0.0.1:%d\",\"port\":%d,\"token\":\"%s\","
-        "\"pid\":%lu,\"version\":\"%s\",\"apiVersion\":\"%s\",\"mcpEndpoint\":\"http://127.0.0.1:%d/mcp\",\"mcpTransport\":\"streamable-http\"}\n",
-        port, port, g_token, GetCurrentProcessId(), ASB_PRODUCT_VER, ASB_API_VERSION,port);
+        "\"pid\":%lu,\"version\":\"%s\",\"apiVersion\":\"%s\",\"mcpEndpoint\":\"%s\",\"mcpTransport\":\"streamable-http\"}\n",
+        port, port, g_token, GetCurrentProcessId(), ASB_PRODUCT_VER, ASB_API_VERSION,asb_mcp_endpoint(g_mcp));
     if (length < 0 || !SetEndOfFile(file) ||
         !WriteFile(file, json, (DWORD)length, &written, NULL) || written != (DWORD)length ||
         !FlushFileBuffers(file)) goto done;
@@ -1957,6 +2352,11 @@ static int http_start(int *out_port)
 {
     HTTPAPI_VERSION ver = HTTPAPI_VERSION_2;
     HTTP_BINDING_INFO binding; ULONG r; int port;
+    int preferred = asb_get_api_port();
+    if (preferred < 1 || preferred > 65535) {
+        hlog(L"FATAL: ApiPort must be an integer from 1 to 65535 in vms.cfg [Settings].");
+        return 0;
+    }
 
     r = HttpInitialize(ver, HTTP_INITIALIZE_SERVER, NULL);
     if (r) { hlog(L"HttpInitialize failed (%lu)", r); return 0; }
@@ -1973,12 +2373,14 @@ static int http_start(int *out_port)
     r = HttpSetUrlGroupProperty(g_url_group, HttpServerBindingProperty, &binding, sizeof(binding));
     if (r) { hlog(L"HttpSetUrlGroupProperty failed (%lu)", r); return 0; }
 
-    for (port = DEFAULT_PORT; port < DEFAULT_PORT + 20; port++) {
+    for (port = preferred; port <= 65535; port++) {
         wchar_t url[64];
         swprintf_s(url, 64, L"http://127.0.0.1:%d/", port);
         r = HttpAddUrlToUrlGroup(g_url_group, url, 0, 0);
-        if (r == NO_ERROR) { *out_port = port; hlog(L"listening on %s", url); return 1; }
-        hlog(L"HttpAddUrlToUrlGroup %s failed (%lu); trying next port", url, r);
+        if (r == NO_ERROR) { *out_port = port; return 1; }
+        if (r != ERROR_ALREADY_EXISTS && r != ERROR_SHARING_VIOLATION) {
+            hlog(L"HttpAddUrlToUrlGroup %s failed (%lu)", url, r);return 0;
+        }
     }
     hlog(L"FATAL: no free port found.");
     return 0;
@@ -2104,8 +2506,21 @@ static DWORD WINAPI api_thread(LPVOID unused)
         }
     }
     free(req);
+    InterlockedExchange(&g_server_done, 1);
     if (stop && g_gui_hwnd) PostMessageW(g_gui_hwnd, WM_ASB_API_SHUTDOWN, 0, 0);
+    else if (!g_stop_all && g_gui_hwnd) ui_refresh_from_core();
     return 0;
+}
+
+void asb_api_append_mcp_info(JsonBuilder *json)
+{
+    wchar_t endpoint[64] = {0}, path[MAX_PATH];
+    if (g_server_thread && !g_server_done && !g_stop_all)
+        swprintf_s(endpoint, ARRAYSIZE(endpoint), L"%S", asb_mcp_endpoint(g_mcp));
+    programdata_path(path, ARRAYSIZE(path), L"host.json");
+    jb_bool(json, L"mcpOnline", endpoint[0] != 0);
+    jb_string(json, L"mcpEndpoint", endpoint);
+    jb_string(json, L"mcpDiscoveryPath", path);
 }
 
 BOOL asb_api_start(HINSTANCE instance, HWND owner)
@@ -2129,9 +2544,11 @@ BOOL asb_api_start(HINSTANCE instance, HWND owner)
     if (!g_mcp) { asb_api_stop();return FALSE; }
     g_api_subscription = asb_events_subscribe(api_event, NULL);
     if (!g_api_subscription) { asb_api_stop(); return FALSE; }
+    InterlockedExchange(&g_server_done, 0);
     g_server_thread = CreateThread(NULL, 0, api_thread, NULL, 0, NULL);
     if (!g_server_thread) { asb_api_stop(); return FALSE; }
     if (!write_discovery(port)) { asb_api_stop(); return FALSE; }
+    asb_api_log_endpoints((unsigned)port);
     return TRUE;
 }
 
@@ -2155,7 +2572,7 @@ void asb_api_stop(void)
         CloseHandle(g_server_thread); g_server_thread = NULL;
     }
     EnterCriticalSection(&g_ev_cs);
-    while (g_sse_count || g_headless_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
+    while (g_sse_count || g_headless_count || g_ssh_read_count || g_mcp_count) SleepConditionVariableCS(&g_ev_cv, &g_ev_cs, INFINITE);
     LeaveCriticalSection(&g_ev_cs);
     asb_mcp_destroy(g_mcp);g_mcp=NULL;
     if (g_url_group) { HttpCloseUrlGroup(g_url_group); g_url_group = 0; }
@@ -2224,6 +2641,7 @@ int run_headless(HINSTANCE hInst, const wchar_t *cmdline)
 
     if (!asb_api_start(hInst, NULL)) { asb_cleanup(); return 1; }
     WaitForSingleObject(g_server_thread, INFINITE);
+    asb_file_forget(0);
     asb_api_stop();
 
     asb_cleanup();

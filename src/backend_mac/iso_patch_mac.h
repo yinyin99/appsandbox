@@ -16,6 +16,19 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 
 @interface IsoPatchMac : NSObject
 
++ (NSString *)currentKeyboardSourceID;
+
++ (void)buildUbuntuDiskWithISO:(NSURL *)isoURL
+                       outDisk:(NSURL *)diskURL
+                        vmName:(NSString *)name
+                     adminUser:(NSString *)user
+                     adminPass:(NSString *)password
+                        diskGb:(int)diskGb
+                    sshEnabled:(BOOL)sshEnabled
+                keyboardSource:(NSString *)sourceID
+                      progress:(IsoPatchProgress)progress
+                    completion:(IsoPatchCompletion)completion;
+
 /* Path to the bundled iso-patch-mac binary; nil if not located. */
 + (nullable NSString *)toolPath;
 
@@ -24,6 +37,8 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
                    completion:(IsoPatchCompletion)completion;
 
 + (void)stopWorkers;
++ (void)growDiskAtURL:(NSURL *)diskURL diskGb:(int)diskGb guestType:(NSString *)guestType
+           completion:(IsoPatchCompletion)completion;
 
 + (void)installMacOSWithName:(NSString *)name
                        vmDir:(NSURL *)vmDir
@@ -38,6 +53,7 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
 + (void)stageAgentIntoDiskAtURL:(NSURL *)diskURL
                agentResourceDir:(NSString *)agentResDir
                        adminUser:(NSString *)adminUser
+                  keyboardSource:(NSString *)sourceID
                     computerName:(NSString *)computerName
                           diskGb:(int)diskGb
                      sshEnabled:(BOOL)sshEnabled
@@ -48,10 +64,12 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
                         outDisk:(NSURL *)outDiskURL
                signedPayloadZip:(NSString *)signedPayloadZip
                       netkvmZip:(nullable NSString *)netkvmZip
+                     vioscsiZip:(nullable NSString *)vioscsiZip
                      sshMsiPath:(nullable NSString *)sshMsiPath
                          vmName:(NSString *)vmName
                       adminUser:(NSString *)adminUser
                       adminPass:(NSString *)adminPass
+                 keyboardSource:(NSString *)sourceID
                            lang:(nullable NSString *)lang
                          diskGb:(int)diskGb
                        testMode:(BOOL)testMode
@@ -71,11 +89,17 @@ typedef void (^IsoPatchCompletion)(NSError * _Nullable error);
  * there is no bundled fallback). Blocking; call off-main. */
 + (nullable NSString *)ensureSignedWinPayloadZipCached;
 
++ (nullable NSTask *)stageWindowsGpuPayloadAtURL:(NSURL *)directory
+                                          releaseZip:(NSString *)zip
+                                           completion:(IsoPatchCompletion)completion;
+
 /* Ensure the vendored NetKVM (virtio-net) zip is cached locally. Mirrors ensureSignedWinPayloadZipCached:
  * downloads the small BSD-3 zip from the public repo on first use (single atomic write) and returns the
  * cached PATH. build-windows extracts it into the guest's drivers. Returns nil on failure (the VM then
  * builds without a guest NIC). Blocking; call off-main. */
 + (nullable NSString *)ensureNetkvmZipCached;
+
++ (nullable NSString *)ensureVioscsiZipCached;
 
 @end
 

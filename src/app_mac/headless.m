@@ -9,16 +9,20 @@
 #import "vm_dir.h"
 #include "headless.h"
 #import "AppDelegate.h"
+#import "MainWindowController.h"
+#import "ui.h"
 #include "asb_types.h"
 #include "asb_events.h"
 #include "api_contract.h"
 #include "api_operations.h"
 #include "mcp_server.h"
 #include "headless_vm.h"
+#include "../core/file_transfer.h"
 #include "input_keys.h"
 #include <ImageIO/ImageIO.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <limits.h>
 
 #include <sys/socket.h>
 #include <sys/file.h>
@@ -36,8 +40,6 @@
 #include <stdarg.h>
 
 #define ASB_API_VERSION  "v1"
-#define DEFAULT_PORT     8787
-#define PORT_TRIES       20
 #define BODY_MAX         ASB_API_BODY_MAX
 #define REQ_HDR_MAX      16384
 
@@ -67,7 +69,7 @@ static NSString *support_dir(void) {   /* .../Application Support/AppSandbox */
     return [[VmDir vmsRootDirectory] URLByDeletingLastPathComponent].path;
 }
 
-static NSString *discovery_path(void) {
+NSString *asb_api_discovery_path(void) {
     return [support_dir() stringByAppendingPathComponent:@"host.json"];
 }
 
@@ -295,10 +297,10 @@ static void write_discovery(int port) {
         @"pid":        @(getpid()),
         @"version":    product_version(),
         @"apiVersion": @ASB_API_VERSION,
-        @"mcpEndpoint": [NSString stringWithFormat:@"http://127.0.0.1:%d/mcp", port],
+        @"mcpEndpoint": @(asb_mcp_endpoint(g_mcp)),
         @"mcpTransport": @"streamable-http",
     };
-    NSString *path = discovery_path();
+    NSString *path = asb_api_discovery_path();
     [json_str(d) writeToFile:path atomically:YES
                     encoding:NSUTF8StringEncoding error:nil];
     chmod(path.fileSystemRepresentation, 0600);   /* token gate = file perms */
@@ -307,7 +309,7 @@ static void write_discovery(int port) {
 }
 
 static void delete_discovery(void) {
-    [[NSFileManager defaultManager] removeItemAtPath:discovery_path() error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:asb_api_discovery_path() error:nil];
 }
 
 /* ---- Create-input validation ----
@@ -323,18 +325,20 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
                                      NSString *disk_directory,BOOL is_template) {
     BOOL is_mac = [os.lowercaseString isEqualToString:@"macos"];
     BOOL is_win = [os.lowercaseString isEqualToString:@"windows"];
-    if (!is_mac && !is_win)
-        return @"Only macOS and Windows guests are supported on a macOS host.";
+    BOOL is_linux = [os.lowercaseString isEqualToString:@"linux"];
+    if (!is_mac && !is_win && !is_linux) return @"Unsupported guest operating system.";
 
     if (!name.length) return @"VM name is required.";
     if (is_win) {
         if (name.length > 15) return @"VM name cannot exceed 15 characters (NetBIOS limit).";
     } else if (name.length > 63) {
-        return @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
+        return is_linux ? @"VM name cannot exceed 63 characters (Ubuntu hostname limit)."
+                        : @"VM name cannot exceed 63 characters (macOS LocalHostName limit).";
     }
     BOOL all_digits = YES;
     for (NSUInteger i = 0; i < name.length; i++) {
         unichar ch = [name characterAtIndex:i];
+        if (is_linux && ch >= 'A' && ch <= 'Z') return @"Ubuntu hostname must be lowercase.";
         BOOL ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
                   (ch >= '0' && ch <= '9') || ch == '-';
         if (!ok) return @"VM name can only contain letters, digits, and hyphens.";
@@ -352,13 +356,9 @@ static NSString *validate_create_mac(NSString *name, NSString *os,
     NSString *passwordError = asb_mac_validate_password(os, password);
     if (passwordError) return passwordError;
 
-    /* numeric ranges (0 = unset -> the core fills a default). The even-RAM
-       rule is kept for interface parity with the GUI/Windows daemon. */
-    if (ram_mb != 0) {
-        if (ram_mb < 512)    return @"RAM must be at least 512 MB.";
-        if (ram_mb % 2 != 0) return @"RAM must be 2 MB-aligned (an even number of MB).";
-    }
-    if (hdd_gb != 0 && hdd_gb < 1)       return @"Disk size must be at least 1 GB.";
+    const char *resource_error=ram_mb?asb_api_validate_ram_mb(ram_mb):NULL;
+    if (!resource_error && hdd_gb) resource_error=asb_api_validate_hdd_gb(hdd_gb,is_linux);
+    if (resource_error) return @(resource_error);
     if (cpu_cores != 0 && cpu_cores < 1) return @"CPU cores must be at least 1.";
     if (gpu_mode < 0 || gpu_mode > 1)    return @"gpuMode must be 0 (None) or 1 (Default).";
     if (net_mode != 1) return @"networkMode must be 1 (NAT) on macOS; other modes are not implemented.";
@@ -708,25 +708,37 @@ static void cleanup_and_exit(int code) {
 
 /* ---- Request dispatch. Returns 1 if the daemon should stop. ---- */
 
+static BOOL display_is_open(const AsbVmMac *vm)
+{
+    return vm && vm->display && !vm->display.userClosed;
+}
+
 static NSDictionary *api_vm_snapshot(const AsbVmMac *vm)
 {
     NSDictionary *snapshot=asb_mac_vm_snapshot(vm);
     NSArray *fields=[NSJSONSerialization JSONObjectWithData:[@(asb_api_vm_fields_json()) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     NSMutableDictionary *result=[NSMutableDictionary dictionary];
     for (NSString *field in fields) result[field]=snapshot[field] ?: @"";
+    for (NSString *field in @[@"gpuMemoryMb", @"gpuAcceptedMemoryMb", @"gpuWorkerReady"]) result[field] = snapshot[field];
+    if (![result[@"agentVersion"] length]) result[@"agentVersion"] = @"unknown";
     return result;
 }
 
-typedef struct { ApiClient *client;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
-static _Atomic unsigned g_service_count;
+typedef struct { ApiClient *client;_Atomic unsigned *count;AsbMacHeadlessTarget target;char operation[32],body[BODY_MAX+1]; } ServiceCall;
+static _Atomic unsigned g_service_count,g_ssh_read_count;
 
 static NSDictionary *input_status_object(const AsbMacHeadlessTarget *target,const AsbMacInputStatus *s)
 {
     char identity[ASB_VM_ID_TEXT_SIZE];asb_vm_id_format(target->id,identity);
     __block BOOL open=NO,focused=NO;
-    on_main(^{ AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);open=vm && vm->display && !vm->display.userClosed;
+    on_main(^{ AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);open=display_is_open(vm);
         focused=open && vm->display.window.isKeyWindow; });
+    char array[INPUT_PAD_SLOTS*256];
+    if (!asb_api_gamepads_json(&s->gamepads,array,sizeof(array))) return nil;
+    NSArray *pads=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:array length:strlen(array)] options:0 error:nil];
+    if (!pads) return nil;
     NSMutableDictionary *result=[@{@"vmId":@(identity),@"vm":@(target->name),
+        @"gamepadVersion":@(s->gamepads.version),@"gamepadError":@(asb_gamepad_error(&s->gamepads)),@"gamepads":pads,
         @"state":(s->flags&ASB_STATUS_AGENT_HAS_CONTROL)?@"agent":(s->flags&ASB_STATUS_USER_PAUSED)?@"user":@"available",
         @"generation":@(s->generation),@"work_id":@(s->work_id),
         @"agent_has_control":@((BOOL)((s->flags&ASB_STATUS_AGENT_HAS_CONTROL)!=0)),
@@ -757,7 +769,7 @@ static NSData *capture_png(AsbScreenshotReply *reply,unsigned char *pixels)
     return ok?data:nil;
 }
 
-typedef struct { AsbMacInput *session;uint32_t lease; } InputExecution;
+typedef struct { AsbMacInput *session;uint32_t lease,devices; } InputExecution;
 static uint32_t input_send_packet(void *context,const InputPacket *packet)
 {
     InputExecution *e=context;return asb_mac_input_send(e->session,1,e->lease,packet);
@@ -768,30 +780,29 @@ static uint32_t input_text_packet(void *context,uint32_t scalar)
     for (unsigned i=0;i<count && !error;++i) error=input_send_packet(context,&packets[i]);
     return error;
 }
-static uint32_t input_barrier(void *context)
+static uint32_t input_barrier(void *context,int pad)
 {
-    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,10000);
+    InputExecution *e=context;return asb_mac_input_barrier(e->session,e->lease,pad?e->devices&~ASB_BATCH_DESKTOP:ASB_BATCH_DESKTOP,10000);
 }
 static void input_sleep(unsigned ms) { usleep(ms*1000); }
 
-static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,uint32_t lease)
+static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *session,NSDictionary *body,const AsbMacInputStatus *status)
 {
+    uint32_t lease=status->generation;
     NSString *source=json_str(body);wchar_t *wide=calloc(source.length+1,sizeof(*wide));
-    ApiJsonToken *tokens=calloc(8192,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
+    ApiJsonToken *tokens=calloc(ASB_API_JSON_TOKENS,sizeof(*tokens));ApiJson json;AsbApiInputAction actions[128]={0};int count=0;
     uint32_t error=wide && tokens?0:ASB_MEMORY;
     if (!error) {
         for (NSUInteger i=0;i<source.length;++i) wide[i]=[source characterAtIndex:i];
-        if (!api_json_parse(&json,wide,tokens,8192)) error=ASB_INVALID;
-        else error=asb_api_parse_input(&json,actions,&count);
+        if (!api_json_parse(&json,wide,tokens,ASB_API_JSON_TOKENS)) error=ASB_INVALID;
+        else error=asb_api_parse_input(&json,actions,&count,
+            status->keyboard_version>=INPUT_KEYBOARD_UNICODE_VERSION || !strcasecmp(target->os_type,"Windows"));
     }
     for (int i=0;i<count && !error;++i) {
-        if (!strcasecmp(target->os_type,"macOS")) {
-            if (actions[i].type==INPUT_UNICODE) { error=120;break; }
-            if (actions[i].type==INPUT_KEY_PHYSICAL) {
-                InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
-                    actions[i].extended?INPUT_KEY_EXTENDED:0};
-                if (asb_mac_key_code(&packet)<0) { error=120;break; }
-            }
+        if (actions[i].type==INPUT_KEY_PHYSICAL && !strcasecmp(target->os_type,"macOS")) {
+            InputPacket packet={INPUT_MAGIC,INPUT_KEY_PHYSICAL,0,(uint32_t)actions[i].scan,
+                actions[i].extended?INPUT_KEY_EXTENDED:0};
+            if (asb_mac_key_code(&packet)<0) { error=120;break; }
         }
         if (actions[i].type==ASB_API_TEXT) for (const wchar_t *p=actions[i].text;*p && !error;++p) {
             InputPacket packets[8];unsigned n;error=asb_mac_text_packets((uint32_t)*p,packets,&n);
@@ -800,10 +811,11 @@ static uint32_t execute_input(const AsbMacHeadlessTarget *target,AsbMacInput *se
             asb_mac_input_dimensions(target->id,(unsigned)actions[i].width,(unsigned)actions[i].height);
     }
     if (!error) {
-        error=asb_mac_input_begin_batch(session);
+        uint32_t devices=asb_api_input_devices(actions,count);
+        error=asb_mac_input_begin_batch(session,lease,devices);
         if (!error) {
-            InputExecution context={session,lease};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep};
-            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session);
+            InputExecution context={session,lease,devices};AsbApiInputOps ops={input_send_packet,input_text_packet,input_barrier,input_sleep,!strcasecmp(target->os_type,"Linux")};
+            error=asb_api_perform_input(actions,count,&context,&ops);asb_mac_input_end_batch(session,devices);
         }
     }
     for (int i=0;i<count;++i) free(actions[i].text);
@@ -822,13 +834,14 @@ static int copy_label(NSDictionary *body,NSString *key,char *out,size_t capacity
 static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
 {
     const AsbMacHeadlessTarget *target=&call->target;const char *operation=call->operation;
+    if (!strncmp(operation,"file_",5)) return asb_mac_file_execute(target,operation,call->body,target->transfer_id,result);
     char vm[ASB_VM_ID_TEXT_SIZE],ssh[24];asb_vm_id_format(target->id,vm);
     if (!strncmp(operation,"ssh_",4)) {
         uint64_t session=target->ssh_session;uint32_t error=0;
         if (!strcmp(operation,"ssh_open")) {
             NSString *command=body[@"command"] ?: @"";
             if (command.length>16384) return ASB_INVALID;
-            error=asb_mac_ssh_open(target,command.UTF8String,&session);
+            error=asb_mac_ssh_open(target,command.UTF8String,[body[@"pty"] boolValue],&session);
         } else if (!strcmp(operation,"ssh_close")) error=asb_mac_ssh_close(target->id,session);
         else if (!strcmp(operation,"ssh_read")) {
             AsbMacSshOutput output;error=asb_mac_ssh_read(target->id,session,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:1000,&output);
@@ -857,8 +870,11 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
         uint32_t error=asb_mac_capture(target,body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:5000,&reply,&pixels);
         if (!error) {
             NSData *png=capture_png(&reply,pixels);
+            const AsbApiGuestOs *guest=asb_api_guest_os_utf8(target->os_type);
+            NSString *os_type=guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(target->os_type);
+            NSString *os_name=guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(target->os_type);
             if (!png) error=ASB_DATA;
-            else *result=@{@"metadata":@{@"vmId":@(vm),@"vm":@(target->name),@"osType":@(target->os_type),
+            else *result=@{@"metadata":@{@"vmId":@(vm),@"vm":@(target->name),@"osType":os_type,@"osName":os_name,
                 @"width":@(reply.width),@"height":@(reply.height),@"stride":@(reply.stride),@"frameSeq":@(reply.frame_seq),
                 @"gpuSharingActive":@((BOOL)((reply.flags&ASB_SCREENSHOT_GPU_SHARED)!=0)),@"elapsedMs":@(asb_mac_milliseconds()-start)},
                 @"image":@{@"mimeType":@"image/png",@"data":[png base64EncodedStringWithOptions:0]}};
@@ -880,7 +896,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
             __block VzDisplayWindow *display=nil;
             if (native) on_main(^{
                 AsbVmMac *vm=asb_mac_vm_find_by_id(target->id);
-                if (vm && vm->run_id==target->run_id && vm->display && !vm->display.userClosed && vm->display.window.visible) {
+                if (display_is_open(vm) && vm->run_id==target->run_id && vm->display.window.visible) {
                     display=vm->display;if (transfer) [display prepareForAgentInput];
                 }
             });
@@ -891,7 +907,7 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     else if (!strcmp(operation,"input")) {
         asb_mac_input_status(session,&status);
         error=status.flags&ASB_STATUS_AGENT_CANCELLED?ASB_CANCELLED:
-            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,status.generation);
+            !(status.flags&ASB_STATUS_AGENT_HAS_CONTROL)?ASB_DENIED:execute_input(target,session,body,&status);
     } else if (!strcmp(operation,"wait_control")) {
         uint64_t deadline=asb_mac_milliseconds()+(body[@"timeoutMs"]?[body[@"timeoutMs"] unsignedIntValue]:30000);
         do {
@@ -902,7 +918,8 @@ static uint32_t service_execute(ServiceCall *call,NSDictionary *body,id *result)
     } else if (strcmp(operation,"input_status")) error=ASB_INVALID;
     if (!error) {
         asb_mac_input_status(session,&status);NSDictionary *control=input_status_object(target,&status);
-        *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
+        if (!control) error=ASB_MEMORY;
+        else *result=!strcmp(operation,"input")?@{@"handledActions":@([body[@"actions"] count]),
             @"acknowledgement":!strcasecmp(target->os_type,"macOS")?@"virtual_device_dispatched":@"injector_processed",@"control":control}:control;
     }
     asb_mac_input_release(session);return error;
@@ -914,6 +931,67 @@ static void service_error(int fd,uint32_t error,int input_operation)
     send_err(fd,response.status,"Operation Failed",@(response.code),@(response.message));
 }
 
+static NSString *vm_edit_gpu_id(const AsbVmMac *vm, NSDictionary *body, int *mode, int *memory)
+{
+    NSString *gpuId = body[@"gpuId"];
+    *mode = body[@"gpuMode"] ? [body[@"gpuMode"] intValue] : gpuId.length ? 1 : vm->gpu_mode;
+    if (!gpuId) gpuId = *mode == 1 && vm->windows_gpu_pv ? ASB_MAC_METAL_GPU_ID : @"";
+    *memory = body[@"gpuMemoryMb"] ? [body[@"gpuMemoryMb"] intValue] :
+        gpuId.length && vm->windows_gpu_pv ? vm->gpu_memory_mb : 0;
+    return gpuId;
+}
+
+static int apply_vm_settings(AsbVmId vm_id, NSDictionary *body)
+{
+    for (NSString *field in @[@"ramMb", @"cpuCores", @"networkMode"]) {
+        if (!body[field]) continue;
+        NSString *value = [NSString stringWithFormat:@"%d", [body[field] intValue]];
+        int result = asb_mac_vm_edit(vm_id, field.UTF8String, value.UTF8String);
+        if (result != BACKEND_OK) return result;
+    }
+    if (body[@"gpuMode"] || body[@"gpuId"] || body[@"gpuMemoryMb"]) {
+        AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+        if (!vm) return BACKEND_ERR_NOT_FOUND;
+        int mode, memory;
+        NSString *gpuId = vm_edit_gpu_id(vm, body, &mode, &memory);
+        return asb_mac_vm_set_gpu(vm_id, mode, gpuId, memory);
+    }
+    return BACKEND_OK;
+}
+
+static void serve_disk_edit(ServiceCall *call, NSDictionary *body)
+{
+    AsbVmId vm_id = call->target.id;
+    NSString *size = [NSString stringWithFormat:@"%d", [body[@"hddGb"] intValue]];
+    __block int rc = BACKEND_ERR_FAILED;
+    __block NSString *detail = nil;
+    __block NSDictionary *snapshot = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    on_main(^{
+        asb_mac_vm_set_disk_size(vm_id, size.UTF8String, ^(int result, NSString *error) {
+            rc = result;
+            detail = error;
+            if (rc == BACKEND_OK && !g_stop_all) {
+                rc = apply_vm_settings(vm_id, body);
+                AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+                if (vm) snapshot = api_vm_snapshot(vm);
+            }
+            dispatch_semaphore_signal(done);
+        });
+    });
+    while (!g_stop_all) {
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0) continue;
+        int fd = call->client->fd;
+        if (rc == BACKEND_OK && snapshot) send_json(fd, 200, "OK", json_str(snapshot));
+        else if (rc == BACKEND_ERR_AGENT_UNSUPPORTED)
+            send_err(fd, 409, "Conflict", @"disk_resize_agent_unsupported", detail);
+        else if (rc == BACKEND_ERR_FAILED && detail)
+            send_err(fd, 500, "Operation Failed", @"operation_failed", detail);
+        else send_rc(fd, "editVm", @(call->target.name), vm_id, rc);
+        break;
+    }
+}
+
 static void *service_thread(void *context)
 {
     ServiceCall *call=context;pthread_detach(pthread_self());
@@ -921,10 +999,17 @@ static void *service_thread(void *context)
         if (!strcmp(call->operation,"screenshot")) pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0);
         NSData *data=[NSData dataWithBytes:call->body length:strlen(call->body)];
         NSDictionary *body=data.length?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:@{};
-        id result=nil;uint32_t error=service_execute(call,body,&result);
-        if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
-        else send_json(call->client->fd,200,"OK",json_str(result ?: @{}));
-        asb_mac_channel_release(call->target.channel);client_close(call->client);free(call);--g_service_count;
+        if (!strcmp(call->operation,"edit_disk")) serve_disk_edit(call,body);
+        else {
+            id result=nil;uint32_t error=service_execute(call,body,&result);
+            if (error && !strncmp(call->operation,"file_",5)) send_err(call->client->fd,asb_file_http_status(error),"File operation failed",@(asb_file_http_error_code(error)),@(asb_file_error(error)));
+            else if (error) service_error(call->client->fd,error,strcmp(call->operation,"screenshot") && strncmp(call->operation,"ssh_",4));
+            else {
+                int accepted=!strcmp(call->operation,"file_transfer_start") || !strcmp(call->operation,"file_transfer_batch");
+                send_json(call->client->fd,accepted?202:200,accepted?"Accepted":"OK",json_str(result ?: @{}));
+            }
+        }
+        asb_mac_channel_release(call->target.channel);client_close(call->client);--*call->count;free(call);
     }
     return NULL;
 }
@@ -932,8 +1017,10 @@ static void *service_thread(void *context)
 static int defer_service(int fd,const HttpReq *request,uint64_t identity,const wchar_t *operation,uint64_t session_id)
 {
     ServiceCall *call=calloc(1,sizeof(*call));if (!call) { send_err(fd,500,"Internal Server Error",@"memory",@"Allocation failed.");return 0; }
-    if (atomic_fetch_add(&g_service_count,1)>=64) {
-        --g_service_count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
+    BOOL reading=!wcscmp(operation,L"ssh_read");
+    call->count=reading?&g_ssh_read_count:&g_service_count;
+    if (atomic_fetch_add(call->count,1)>=(reading?ASB_MAX_SSH_SESSIONS:64)) {
+        --*call->count;free(call);send_err(fd,503,"Service Unavailable",@"busy",@"Too many active headless requests.");return 0;
     }
     __block BOOL exists=NO,running=NO;__block AsbMacHeadlessTarget target={0};
     on_main(^{
@@ -944,14 +1031,15 @@ static int defer_service(int fd,const HttpReq *request,uint64_t identity,const w
             strlcpy(target.name,vm->name,sizeof(target.name));strlcpy(target.os_type,vm->os_type,sizeof(target.os_type));
         }
     });
-    if (!exists || (!running && wcscmp(operation,L"input_status"))) {
-        --g_service_count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
+    if (!exists || (!running && wcscmp(operation,L"input_status") && wcscmp(operation,L"edit_disk") &&
+        wcscmp(operation,L"file_transfer_list") && wcscmp(operation,L"file_transfer_status") && wcscmp(operation,L"file_transfer_cancel"))) {
+        --*call->count;free(call);send_err(fd,exists?409:404,exists?"Conflict":"Not Found",exists?@"not_running":@"not_found",exists?@"VM is not running.":@"no such VM");return 0;
     }
-    call->target=target;call->target.ssh_session=session_id;call->client=g_serving_client;
+    call->target=target;call->target.ssh_session=session_id;call->target.transfer_id=session_id;call->client=g_serving_client;
     for (size_t i=0;operation[i] && i+1<sizeof(call->operation);++i) call->operation[i]=(char)operation[i];
     memcpy(call->body,request->body,strlen(request->body)+1);pthread_t thread;
     if (pthread_create(&thread,NULL,service_thread,call)) {
-        --g_service_count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
+        --*call->count;asb_mac_channel_release(target.channel);free(call);send_err(fd,500,"Internal Server Error",@"thread",@"Worker creation failed.");return 0;
     }
     return 2;
 }
@@ -964,10 +1052,16 @@ static int handle_request(int fd, HttpReq *r) {
 
     /* /v1/version is open; everything else requires the token. */
     if (isGET && [path isEqualToString:@"/v1/version"]) {
+        NSMutableDictionary *capabilities = [NSJSONSerialization JSONObjectWithData:
+            [@(asb_api_capabilities_json(0)) dataUsingEncoding:NSUTF8StringEncoding]
+            options:NSJSONReadingMutableContainers error:nil];
+        BOOL metal = asb_mac_gpu_choices().count != 0;
+        capabilities[@"gpuSelection"] = @(metal);
+        capabilities[@"metalGpuMemory"] = @(metal);
         send_json(fd, 200, "OK", json_str(@{
             @"product": @"AppSandbox", @"version": product_version(),
             @"apiVersion": @ASB_API_VERSION, @"hostOs": @"macOS",
-            @"capabilities": [NSJSONSerialization JSONObjectWithData:[@(asb_api_capabilities_json(0)) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] }));
+            @"capabilities": capabilities }));
         return 0;
     }
     if (!auth_ok(r)) {
@@ -993,6 +1087,52 @@ static int handle_request(int fd, HttpReq *r) {
         return 0;
     }
 
+    BOOL windowedGrid = isPOST && [path isEqualToString:@"/v1/host/grid/window"];
+    BOOL gridRoute = [path isEqualToString:@"/v1/host/grid"];
+    if (windowedGrid || (isGET && [path isEqualToString:@"/v1/host/monitors"]) ||
+        (gridRoute && (isPOST || isGET || isPUT || !strcmp(r->method,"DELETE")))) {
+        __block NSInteger status = 501;
+        __block NSDictionary *result;
+        on_main(^{
+            MainWindowController *controller = [(AppDelegate *)NSApp.delegate mainWindowController];
+            if (!controller) return;
+            if (isGET) {
+                result = gridRoute ? (controller.viewerGrid ?: @{@"active": @NO}) : @{@"monitors": [controller hostMonitors]};
+                status = 200;
+                return;
+            }
+            if (!isPOST) {
+                if (!controller.viewerGrid) { status = 409; return; }
+                if (isPUT) {
+                    wchar_t *settings = api_json_wide(r->body);
+                    wchar_t *state = api_json_wide(json_str(controller.viewerGrid).UTF8String);
+                    BOOL valid = asb_api_validate_grid(settings,state);
+                    free(settings);
+                    free(state);
+                    if (!valid) { status = 400; return; }
+                }
+                ui_post_message(@{@"type": isPUT ? @"gridConfigure" : @"gridClose", @"settings": requestBody});
+                status = 202;
+                return;
+            }
+            NSString *expanded = requestBody[@"expandedVmId"];
+            if (expanded && ![expanded isEqualToString:@"all"]) {
+                AsbVmMac *vm = asb_mac_vm_find_by_id(asb_vm_id_parse(expanded.UTF8String));
+                if (!vm || vm->is_template || !vm->running) { status = 400; return; }
+            }
+            NSScreen *screen = windowedGrid ? nil : [controller screenForMonitorId:requestBody[@"monitorId"]];
+            if (!windowedGrid && !screen) { status = 404; return; }
+            status = [controller showGridOnScreen:screen expandedVmId:expanded] ? 202 : 409;
+        });
+        if (status == 200) send_json(fd,200,"OK",json_str(result));
+        else if (status == 202) send_json(fd,202,"Accepted",@"{\"accepted\":true}");
+        else if (status == 400) send_err(fd,400,"Bad Request",@"invalid_arg",isPOST ? @"Specify a running VM id or all for expandedVmId." : @"Specify Swarm Manager settings, a percentage in steps of 5 and unique IDs from grid_status.");
+        else if (status == 404) send_err(fd,404,"Not Found",@"not_found",@"Monitor not found. Refresh host_monitors.");
+        else if (status == 409) send_err(fd,409,"Conflict",@"conflict",@"Open Swarm Manager with grid_open or grid_fullscreen and wait for the window transition before retrying.");
+        else send_err(fd,501,"Not Implemented",@"not_supported",@"Swarm Manager requires the App Sandbox desktop app.");
+        return 0;
+    }
+
     if (isGET && [path isEqualToString:@"/v1/host"]) {
         __block NSDictionary *info = nil;
         on_main(^{
@@ -1009,7 +1149,7 @@ static int handle_request(int fd, HttpReq *r) {
                       @"freeGb":    @([HostInfo freeGb]),
                       @"defaultDiskDirectory": [VmDir vmsRootDirectory].path,
                       @"vmCores":   @(vmCores), @"vmRamMb": @(vmRamMb),
-                      @"vmHddGb":   @(vmHddGb),@"gpus":@[] };
+                      @"vmHddGb":   @(vmHddGb),@"gpus":asb_mac_gpu_choices() };
         });
         send_json(fd, 200, "OK", json_str(info));
         return 0;
@@ -1035,7 +1175,9 @@ static int handle_request(int fd, HttpReq *r) {
                 identity = vm->unique_id;
                 name=@(vm->name);
                 char id[ASB_TEMPLATE_ID_TEXT_SIZE];asb_template_id_format(identity,id);
-                info=@{@"id":@(id),@"name":name,@"osType":@(vm->os_type),@"hddGb":@(vm->hdd_gb),
+                const AsbApiGuestOs *guest=asb_api_guest_os_utf8(vm->os_type);
+                info=@{@"id":@(id),@"name":name,@"osType":guest?[[NSString alloc] initWithBytes:guest->id length:wcslen(guest->id)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),
+                    @"osName":guest?[[NSString alloc] initWithBytes:guest->name length:wcslen(guest->name)*sizeof(wchar_t) encoding:NSUTF32LittleEndianStringEncoding]:@(vm->os_type),@"hddGb":@(vm->hdd_gb),
                     @"ready":@((BOOL)vm->template_ready),@"state":vm->template_ready?@"ready":@"building",
                     @"building":@((BOOL)!vm->template_ready),@"progress":@(vm->template_ready?100:vm->install_progress)};
                 if (!strcmp(r->method,"DELETE")) rc=asb_mac_template_delete(identity);
@@ -1068,6 +1210,8 @@ static int handle_request(int fd, HttpReq *r) {
                               [NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (!b[@"name"]) name = @"";
             NSString *os   = b[@"osType"] ?: @"";
+            const AsbApiGuestOs *guest_os=asb_api_guest_os_utf8(os.UTF8String);
+            if (guest_os) os=@(guest_os->backend_utf8);
             NSString *img  = b[@"imagePath"] ? [b[@"imagePath"] description] : @"";
             if (b[@"diskDirectory"] && ![b[@"diskDirectory"] isKindOfClass:[NSString class]]) {
                 send_err(fd, 400, "Bad Request", @"invalid_arg", @"diskDirectory must be a string.");
@@ -1078,19 +1222,28 @@ static int handle_request(int fd, HttpReq *r) {
             NSString *pass = b[@"adminPass"];
             int ram = [b[@"ramMb"] intValue], hdd = [b[@"hddGb"] intValue];
             int cpu = [b[@"cpuCores"] intValue], gpu = [b[@"gpuMode"] intValue];
+            BOOL isTemplate=[path isEqualToString:@"/v1/templates"] || [b[@"isTemplate"] boolValue];
+            NSString *gpuId = b[@"gpuId"] ?: @"";
+            if (!isTemplate && guest_os && !b[@"gpuId"] && !b[@"gpuMode"]) {
+                NSString *osId = [[NSString alloc] initWithBytes:guest_os->id length:wcslen(guest_os->id)*sizeof(wchar_t)
+                                                       encoding:NSUTF32LittleEndianStringEncoding];
+                for (NSDictionary *choice in asb_mac_gpu_choices())
+                    if ([choice[@"defaultFor"] containsObject:osId]) { gpuId = choice[@"id"]; break; }
+            }
+            if (gpuId.length && !b[@"gpuMode"]) gpu = 1;
+            int gpuMemory = [b[@"gpuMemoryMb"] intValue];
             int net = b[@"networkMode"] ? [b[@"networkMode"] intValue] : ASB_API_DEFAULT_NETWORK_MODE;
             BOOL sshEnabled = [b[@"sshEnabled"] boolValue];
             BOOL sshDeploy  = [b[@"sshDeployKey"] boolValue];
             BOOL testMode   = [b[@"testMode"] boolValue];
-            BOOL isTemplate=[path isEqualToString:@"/v1/templates"] || [b[@"isTemplate"] boolValue];
             wchar_t guest[32]={0};
             for (NSUInteger i=0;i<os.length && i<31;++i) guest[i]=[os characterAtIndex:i];
             if (asb_api_guest_support(0,guest,isTemplate)==120) { send_501(fd,@"Guest platform");return 0; }
             if (b[@"networkMode"] && (net<0 || net>3)) {
                 send_err(fd,400,"Bad Request",@"invalid_arg",@"networkMode must be between 0 and 3.");return 0;
             }
-            if (net!=1 || [b[@"gpuId"] length] || [b[@"netAdapter"] length]) {
-                send_501(fd,@"Selected GPU or network mode");return 0;
+            if (net!=1 || [b[@"netAdapter"] length]) {
+                send_501(fd,@"Selected network mode");return 0;
             }
             NSString *templateName = [b[@"templateName"] isKindOfClass:[NSString class]] ? b[@"templateName"] : @"";
             NSString *templateId = [b[@"templateId"] isKindOfClass:[NSString class]] ? b[@"templateId"] : @"";
@@ -1109,6 +1262,8 @@ static int handle_request(int fd, HttpReq *r) {
             on_main(^{
                 verr = validate_create_mac(name, os, user, pass,
                                            ram, hdd, cpu, gpu, net, diskDirectory,isTemplate);
+                if (!verr) verr = asb_mac_validate_gpu_selection(os, gpu, gpuId, gpuMemory, ram,
+                    isTemplate);
             });
             if (verr) {
                 send_err(fd, 400, "Bad Request", @"invalid_arg", verr);
@@ -1125,7 +1280,7 @@ static int handle_request(int fd, HttpReq *r) {
             on_main(^{
                 if (g_stop_all) return;
                 rc = asb_mac_vm_create(name.UTF8String, os.UTF8String,
-                                       ram, hdd, cpu, gpu, net,
+                                       ram, hdd, cpu, gpu, gpuId.UTF8String, gpuMemory, net,
                                        img.length ? img.UTF8String : NULL,
                                        diskDirectory.UTF8String,
                                        user.UTF8String, pass.UTF8String,
@@ -1204,12 +1359,13 @@ static int handle_request(int fd, HttpReq *r) {
             }
             if (isPUT) {   /* edit -- VM must be stopped (and not installing) */
                 NSDictionary *b = requestBody;
-                if ([b[@"gpuId"] length]) { send_501(fd,@"GPU selection");return 0; }
+                if (b[@"netAdapter"]) { send_501(fd,@"Network adapter selection");return 0; }
                 __block int conflict = 0;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (v && asb_mac_vm_is_building(v)) conflict = 2;
                     else if (v && v->running)  conflict = 1;
+                    else if (v && !v->install_complete) conflict = 3;
                 });
                 if (conflict == 2) {
                     send_err(fd, 409, "Conflict", @"vm_building",
@@ -1221,11 +1377,17 @@ static int handle_request(int fd, HttpReq *r) {
                              @"cannot edit a running VM; stop it first");
                     return 0;
                 }
+                if (conflict == 3) {
+                    send_err(fd, 409, "Conflict", @"vm_install_incomplete",
+                             @"Finish installing the VM before editing its configuration.");
+                    return 0;
+                }
                 if (b[@"ramMb"]) {
                     int iv = [b[@"ramMb"] intValue];
-                    if (iv < 512 || iv % 2 != 0) {
+                    const char *error=asb_api_validate_ram_mb(iv);
+                    if (error) {
                         send_err(fd, 400, "Bad Request", @"invalid_arg",
-                                 @"RAM must be 2 MB-aligned and at least 512 MB");
+                                 @(error));
                         return 0;
                     }
                 }
@@ -1233,6 +1395,13 @@ static int handle_request(int fd, HttpReq *r) {
                     send_err(fd, 400, "Bad Request", @"invalid_arg",
                              @"CPU cores must be at least 1");
                     return 0;
+                }
+                if (b[@"hddGb"]) {
+                    long long gb = [b[@"hddGb"] longLongValue];
+                    if (gb < 1 || gb > INT_MAX || [b[@"hddGb"] doubleValue] != (double)gb) {
+                        send_err(fd, 400, "Bad Request", @"invalid_arg", @"hddGb must be a positive whole number.");
+                        return 0;
+                    }
                 }
                 if (b[@"gpuMode"]) {
                     int iv = [b[@"gpuMode"] intValue];
@@ -1250,21 +1419,31 @@ static int handle_request(int fd, HttpReq *r) {
                         return 0;
                     }
                 }
+                if (b[@"gpuMode"] || b[@"gpuId"] || b[@"gpuMemoryMb"]) {
+                    __block NSString *memoryError = nil;
+                    on_main(^{
+                        const AsbVmMac *vm = asb_mac_vm_find_by_id(vm_id);
+                        if (!vm) return;
+                        int mode, memory;
+                        NSString *gpuId = vm_edit_gpu_id(vm, b, &mode, &memory);
+                        memoryError = asb_mac_validate_gpu_selection(@(vm->os_type), mode, gpuId, memory,
+                            b[@"ramMb"] ? [b[@"ramMb"] intValue] : vm->ram_mb, vm->is_template);
+                    });
+                    if (memoryError) {
+                        send_err(fd, 400, "Bad Request", @"invalid_arg", memoryError);
+                        return 0;
+                    }
+                }
+                if (b[@"hddGb"]) return defer_service(fd, r, vm_id, L"edit_disk", 0);
                 __block int rc = BACKEND_OK;
                 __block NSDictionary *st = nil;
                 on_main(^{
-                    for (NSString *field in @[@"ramMb", @"cpuCores", @"gpuMode", @"networkMode"]) {
-                        if (!b[field]) continue;
-                        NSString *val = [NSString stringWithFormat:@"%d", [b[field] intValue]];
-                        int frc = asb_mac_vm_edit(vm_id, field.UTF8String, val.UTF8String);
-                        if (frc != BACKEND_OK) rc = frc;
-                    }
-                    asb_mac_save();
+                    rc = apply_vm_settings(vm_id, b);
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (v) st = api_vm_snapshot(v);
                 });
                 if (rc == BACKEND_OK && st) send_json(fd, 200, "OK", json_str(st));
-                else                        send_rc(fd, "editVm", name, vm_id, rc);
+                else send_rc(fd, "editVm", name, vm_id, rc);
                 return 0;
             }
             send_err(fd, 405, "Method Not Allowed", @"method", @"unsupported method");
@@ -1341,12 +1520,72 @@ static int handle_request(int fd, HttpReq *r) {
             return 0;
         }
 
+        if ([sub isEqualToString:@"sas"]) {
+            if (!isPOST) {
+                send_err(fd, 405, "Method Not Allowed", @"method", @"use POST to send Ctrl+Alt+Del");
+                return 0;
+            }
+            __block int result = ASB_NOT_SUPPORTED;
+            on_main(^{ result = asb_mac_vm_send_sas(vm_id); });
+            if (result == ASB_NOT_SUPPORTED)
+                send_err(fd, 409, "Conflict", @"not_supported", @"the connected Windows guest does not support Ctrl+Alt+Del");
+            else if (result != ASB_OK)
+                send_err(fd, 409, "Conflict", @"busy", @"the guest agent is busy; retry shortly");
+            else send_json(fd, 202, "Accepted", @"{\"ok\":true,\"accepted\":true}");
+            return 0;
+        }
+
         if ([sub isEqualToString:@"display"]) {
             BOOL isDELETE = strcmp(r->method, "DELETE") == 0;
+            if (strcmp(r->method, "PUT") == 0) {
+                NSNumber *enabled = requestBody[@"automaticallyDisableExtraDisplays"];
+                NSNumber *fullscreen = requestBody[@"fullscreen"];
+                NSNumber *hdr = requestBody[@"hdrEnabled"];
+                const char *error = asb_api_validate_display_options(enabled != nil, fullscreen != nil, hdr != nil);
+                if (error) {
+                    send_err(fd, 400, "Bad Request", @"invalid_arg", @(error));
+                    return 0;
+                }
+                __block int result = ASB_OK;
+                __block BOOL open = YES, viewerReady = YES, grid = NO;
+                on_main(^{
+                    if (fullscreen) {
+                        AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
+                        open = display_is_open(v);
+                        if (!open) return;
+                        grid = [(AppDelegate *)NSApp.delegate mainWindowController].viewerGrid != nil;
+                        if (grid && fullscreen.boolValue) return;
+                    }
+                    if (hdr) result = asb_mac_vm_set_display_hdr_enabled(vm_id, hdr.boolValue);
+                    else if (enabled) result = asb_mac_vm_set_display_monitor_enabled(vm_id, enabled.boolValue);
+                    if (result == ASB_OK && fullscreen && !grid)
+                        viewerReady = asb_mac_set_display_fullscreen(vm_id, fullscreen.boolValue);
+                });
+                if (!open)
+                    send_err(fd, 409, "Conflict", @"no_display", @"open the viewer before configuring fullscreen");
+                else if (grid && fullscreen.boolValue)
+                    send_err(fd, 409, "Conflict", @"conflict", @ASB_GRID_FULLSCREEN_CONFLICT);
+                else if (result == ASB_NOT_SUPPORTED)
+                    send_err(fd, 409, "Conflict", @"not_supported",
+                             hdr ? @"HDR control is unavailable for this guest display" :
+                                   @"the connected Windows guest does not support watcher controls");
+                else if (result != ASB_OK)
+                    send_err(fd, 409, "Conflict", @"busy", @"the guest agent is busy; retry shortly");
+                else if (!viewerReady)
+                    send_err(fd,409,"Conflict",@"display_not_ready",@"open the viewer and wait for any fullscreen transition to finish");
+                else send_json(fd, 202, "Accepted", @"{\"ok\":true,\"accepted\":true}");
+                return 0;
+            }
             if (isPOST) {   /* open (or focus) the display window */
                 __block int rc = BACKEND_OK;
-                on_main(^{ rc = asb_mac_open_display(vm_id); });
-                if (rc == BACKEND_OK)
+                __block BOOL open = NO;
+                on_main(^{
+                    rc = ui_open_display(vm_id);
+                    open = display_is_open(asb_mac_vm_find_by_id(vm_id));
+                });
+                if (rc == BACKEND_OK && !open)
+                    send_json(fd, 202, "Accepted", @"{\"ok\":true,\"accepted\":true,\"displayOpen\":false}");
+                else if (rc == BACKEND_OK)
                     send_json(fd, 200, "OK",
                               json_str(@{ @"ok": @YES, @"displayOpen": @YES }));
                 else if (rc == BACKEND_ERR_NO_DISPLAY)
@@ -1366,9 +1605,12 @@ static int handle_request(int fd, HttpReq *r) {
                 return 0;
             }
             if (isDELETE) {   /* close the window (no-op if already closed) */
-                on_main(^{ asb_mac_close_display(vm_id); });
-                send_json(fd, 200, "OK",
-                          json_str(@{ @"ok": @YES, @"displayOpen": @NO }));
+                __block BOOL open = NO;
+                on_main(^{
+                    if (![(AppDelegate *)NSApp.delegate mainWindowController].viewerGrid) asb_mac_close_display(vm_id);
+                    open = display_is_open(asb_mac_vm_find_by_id(vm_id));
+                });
+                send_json(fd, 200, "OK", json_str(@{ @"ok": @YES, @"displayOpen": @(open) }));
                 return 0;
             }
             if (isGET) {
@@ -1377,20 +1619,29 @@ static int handle_request(int fd, HttpReq *r) {
                    a Windows guest streams VDD frames over ivshmem and is ready only once its IDD
                    driver is up (idd_ready) -- matching the open precondition (asb_mac_open_display). */
                 __block BOOL open = NO, ready = NO;
+                __block int monitor = -1, hdr = -1;
+                __block BOOL sas = NO,fullscreen=NO;
                 on_main(^{
                     AsbVmMac *v = asb_mac_vm_find_by_id(vm_id);
                     if (!v) return;
                     BOOL is_win = (strcasecmp(v->os_type, "Windows") == 0);
-                    open  = (v->display != nil && !v->display.userClosed);
+                    monitor = asb_mac_vm_display_monitor_state(vm_id);
+                    hdr = asb_mac_vm_display_hdr_state(vm_id);
+                    sas = asb_mac_vm_sas_supported(vm_id);
+                    fullscreen=asb_mac_display_fullscreen(vm_id);
+                    open = display_is_open(v);
                     ready = open || (v->running && v->agent_online && (!is_win || v->idd_ready));
                 });
                 send_json(fd, 200, "OK",
                           json_str(@{ @"open": open ? @YES : @NO,
-                                      @"ready": ready ? @YES : @NO }));
+                                      @"ready": ready ? @YES : @NO,
+                                      @"automaticallyDisableExtraDisplays": monitor < 0 ? NSNull.null : (monitor ? @YES : @NO),
+                                      @"hdrEnabled": hdr < 0 ? NSNull.null : (hdr ? @YES : @NO),
+                                      @"sasSupported": @(sas), @"fullscreen":@(fullscreen) }));
                 return 0;
             }
             send_err(fd, 405, "Method Not Allowed", @"method",
-                     @"use GET to poll state, POST to open the display, DELETE to close it");
+                     @"use GET to read state, PUT to configure the display, POST to open it, DELETE to close it");
             return 0;
         }
 
@@ -1483,13 +1734,19 @@ static void *server_thread(void *param) {
         }
     }
     g_server_done = 1;
+    if (!g_stop_all && g_gui_mode) asb_events_changed();
     return NULL;
 }
 
 static int http_start(int *out_port) {
-    for (int port = DEFAULT_PORT; port < DEFAULT_PORT + PORT_TRIES; port++) {
+    int preferred = asb_mac_get_api_port();
+    if (preferred < 1 || preferred > 65535) {
+        hlog(@"FATAL: ApiPort must be an integer from 1 to 65535 in vms.cfg [Settings].");
+        return 0;
+    }
+    for (int port = preferred; port <= 65535; port++) {
         int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (fd < 0) return 0;
+        if (fd < 0) { hlog(@"socket failed: %s", strerror(errno));return 0; }
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
         struct sockaddr_in a;
@@ -1497,20 +1754,26 @@ static int http_start(int *out_port) {
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   /* loopback only */
         a.sin_port = htons((uint16_t)port);
-        if (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
-            listen(fd, 16) == 0) {
-            int flags = fcntl(fd, F_GETFL, 0);
-            if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) { close(fd); continue; }
-            g_listen_fd = fd;
-            *out_port = port;
-            hlog(@"listening on http://127.0.0.1:%d/", port);
-            return 1;
+        if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 16) != 0) {
+            int error = errno;
+            close(fd);
+            if (error != EADDRINUSE) { hlog(@"HTTP listener on port %d failed: %s", port, strerror(error));return 0; }
+            continue;
         }
-        close(fd);
-        hlog(@"port %d unavailable; trying next", port);
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            int error = errno;close(fd);hlog(@"fcntl on port %d failed: %s", port, strerror(error));return 0;
+        }
+        g_listen_fd = fd;
+        *out_port = port;
+        return 1;
     }
-    hlog(@"FATAL: no free port in %d..%d.", DEFAULT_PORT, DEFAULT_PORT + PORT_TRIES - 1);
+    hlog(@"FATAL: no free port in %d..65535.", preferred);
     return 0;
+}
+
+NSString *asb_api_mcp_endpoint(void) {
+    return g_api_started && !g_server_done && !g_stop_all ? @(asb_mcp_endpoint(g_mcp)) : @"";
 }
 
 int asb_api_start(int with_gui) {
@@ -1541,10 +1804,12 @@ int asb_api_start(int with_gui) {
     }
     g_api_started = YES;
     write_discovery(port);
+    asb_api_log_endpoints((unsigned)port);
     return 1;
 }
 
 void asb_api_stop(void) {
+    asb_file_forget(0);
     if (!g_api_started) return;
     g_api_started = NO;
     g_stop_all = 1;

@@ -1,3 +1,4 @@
+#include "../core/linux_provision.h"
 #include "disk_util.h"
 #include "ui.h"
 #include "../../tools/provision/win_provision.h"
@@ -945,6 +946,61 @@ static void remove_staging_dir(const wchar_t *dir)
     RemoveDirectoryW(dir);
 }
 
+static void get_exe_dir(wchar_t *out, size_t out_len)
+{
+    wchar_t *slash;
+    GetModuleFileNameW(NULL, out, (DWORD)out_len);
+    slash = wcsrchr(out, L'\\');
+    if (slash) *slash = L'\0';
+}
+
+static int stage_guest_drivers(const wchar_t *res_dir, const wchar_t *staging, FILE *manifest)
+{
+    static const struct {
+        BOOL disk_only;
+        const wchar_t *files[5];
+    } packages[] = {
+        { FALSE, { L"AppSandboxVDD.dll", L"AppSandboxVDD.inf", L"AppSandboxVDD.cat", L"AppSandboxVDD.cer", L"devcon.exe" } },
+        { FALSE, { L"AppSandboxVAD.sys", L"AppSandboxVAD.inf", L"AppSandboxVAD.cat", L"AppSandboxVAD.cer" } },
+        { FALSE, { L"AppSandboxPad.sys", L"AppSandboxPad.inf", L"AppSandboxPad.cat", L"AppSandboxPad.cer" } },
+        { TRUE, { L"AppSandboxSHM.sys", L"AppSandboxSHM.inf", L"AppSandboxSHM.cat", L"AppSandboxSHM.cer" } },
+        { TRUE, { L"netkvm.inf", L"netkvm.sys", L"netkvm.cat", L"netkvmp.exe", L"virtio-win_license.txt" } }
+    };
+    wchar_t exe[MAX_PATH], primary[MAX_PATH], fallback[MAX_PATH], dest[MAX_PATH];
+    wchar_t src[MAX_PATH], path[MAX_PATH];
+    const wchar_t *dirs[] = { primary, fallback, exe };
+    int count = 0;
+    get_exe_dir(exe, MAX_PATH);
+    if (res_dir) swprintf_s(primary, MAX_PATH, L"%s\\drivers", res_dir);
+    swprintf_s(fallback, MAX_PATH, L"%s\\drivers", exe);
+    if (staging) swprintf_s(dest, MAX_PATH, L"%s\\drivers", staging);
+    for (size_t i = 0; i < ARRAYSIZE(packages); ++i) {
+        if (!manifest && packages[i].disk_only) continue;
+        const wchar_t *const *files = packages[i].files;
+        for (size_t j = res_dir ? 0 : 1; j < ARRAYSIZE(dirs); ++j) {
+            swprintf_s(src, MAX_PATH, L"%s\\%s", dirs[j], files[0]);
+            if (GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) continue;
+            if (staging) CreateDirectoryW(dest, NULL);
+            for (size_t k = 0; k < ARRAYSIZE(packages[i].files) && files[k]; ++k) {
+                swprintf_s(src, MAX_PATH, L"%s\\%s", dirs[j], files[k]);
+                if (GetFileAttributesW(src) == INVALID_FILE_ATTRIBUTES) continue;
+                if (manifest) {
+                    fwprintf(manifest, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, files[k]);
+                } else {
+                    swprintf_s(path, MAX_PATH, L"%s\\%s", dest, files[k]);
+                    if (!CopyFileW(src, path, FALSE)) {
+                        ui_log(L"Failed to stage %s (error %lu)", src, GetLastError());
+                        continue;
+                    }
+                }
+                count++;
+            }
+            break;
+        }
+    }
+    return count;
+}
+
 static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir,
                                   BOOL ssh_enabled, BOOL nat_network);
 
@@ -1049,12 +1105,11 @@ static BOOL generate_unattend_instance(const wchar_t *output_path,
                                         const wchar_t *vm_name,
                                         const wchar_t *admin_user,
                                         const wchar_t *admin_pass,
-                                        const wchar_t *lang)
+                                        const wchar_t *lang,
+                                        const wchar_t *input_locale)
 {
     FILE *f;
     char name_u[64], user_u[256], pass_u[512], lang_u[128], input_u[512];
-    wchar_t input_locale[128];
-    get_host_keyboard_settings(input_locale, ARRAYSIZE(input_locale), NULL, NULL);
     if (!WideCharToMultiByte(CP_UTF8, 0, vm_name, -1, name_u, sizeof(name_u), NULL, NULL) ||
         !WideCharToMultiByte(CP_UTF8, 0, admin_user, -1, user_u, sizeof(user_u), NULL, NULL) ||
         !WideCharToMultiByte(CP_UTF8, 0, admin_pass, -1, pass_u, sizeof(pass_u), NULL, NULL) ||
@@ -1203,106 +1258,7 @@ static void stage_agent_and_setup(const wchar_t *staging, const wchar_t *res_dir
         ui_log(L"Warning: appsandbox-agent.exe not found");
     }
 
-    /* VDD driver files — copy to drivers\ subdirectory if available */
-    {
-        wchar_t drivers_staging[MAX_PATH];
-        wchar_t vdd_dir[MAX_PATH];
-        BOOL found_vdd = FALSE;
-        const wchar_t *vdd_files[] = {
-            L"AppSandboxVDD.dll", L"AppSandboxVDD.inf",
-            L"AppSandboxVDD.cat", L"AppSandboxVDD.cer"
-        };
-        int vf;
-        wchar_t vdd_src[MAX_PATH];
-
-        swprintf_s(drivers_staging, MAX_PATH, L"%s\\drivers", staging);
-
-        if (res_dir) {
-            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", res_dir);
-            swprintf_s(vdd_src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
-            if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
-                found_vdd = TRUE;
-        }
-        if (!found_vdd) {
-            wchar_t exe_dir2[MAX_PATH];
-            wchar_t *slash2;
-            GetModuleFileNameW(NULL, exe_dir2, MAX_PATH);
-            slash2 = wcsrchr(exe_dir2, L'\\');
-            if (slash2) *slash2 = L'\0';
-            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", exe_dir2);
-            swprintf_s(vdd_src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
-            if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
-                found_vdd = TRUE;
-            if (!found_vdd) {
-                wcscpy_s(vdd_dir, MAX_PATH, exe_dir2);
-                swprintf_s(vdd_src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
-                if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
-                    found_vdd = TRUE;
-            }
-        }
-        if (found_vdd) {
-            CreateDirectoryW(drivers_staging, NULL);
-            for (vf = 0; vf < 4; vf++) {
-                swprintf_s(vdd_src, MAX_PATH, L"%s\\%s", vdd_dir, vdd_files[vf]);
-                swprintf_s(file_path, MAX_PATH, L"%s\\%s", drivers_staging, vdd_files[vf]);
-                if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
-                    CopyFileW(vdd_src, file_path, FALSE);
-            }
-            /* devcon.exe — alongside VDD driver files */
-            swprintf_s(vdd_src, MAX_PATH, L"%s\\devcon.exe", vdd_dir);
-            swprintf_s(file_path, MAX_PATH, L"%s\\devcon.exe", drivers_staging);
-            if (GetFileAttributesW(vdd_src) != INVALID_FILE_ATTRIBUTES)
-                CopyFileW(vdd_src, file_path, FALSE);
-        }
-    }
-
-    /* VAD driver files — copy to drivers\ subdirectory if available */
-    {
-        wchar_t drivers_staging[MAX_PATH];
-        wchar_t vad_dir[MAX_PATH];
-        BOOL found_vad = FALSE;
-        const wchar_t *vad_files[] = {
-            L"AppSandboxVAD.sys", L"AppSandboxVAD.inf",
-            L"AppSandboxVAD.cat", L"AppSandboxVAD.cer"
-        };
-        int vf;
-        wchar_t vad_src[MAX_PATH];
-
-        swprintf_s(drivers_staging, MAX_PATH, L"%s\\drivers", staging);
-
-        if (res_dir) {
-            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", res_dir);
-            swprintf_s(vad_src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
-            if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
-                found_vad = TRUE;
-        }
-        if (!found_vad) {
-            wchar_t exe_dir2[MAX_PATH];
-            wchar_t *slash2;
-            GetModuleFileNameW(NULL, exe_dir2, MAX_PATH);
-            slash2 = wcsrchr(exe_dir2, L'\\');
-            if (slash2) *slash2 = L'\0';
-            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", exe_dir2);
-            swprintf_s(vad_src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
-            if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
-                found_vad = TRUE;
-            if (!found_vad) {
-                wcscpy_s(vad_dir, MAX_PATH, exe_dir2);
-                swprintf_s(vad_src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
-                if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
-                    found_vad = TRUE;
-            }
-        }
-        if (found_vad) {
-            CreateDirectoryW(drivers_staging, NULL);
-            for (vf = 0; vf < 4; vf++) {
-                swprintf_s(vad_src, MAX_PATH, L"%s\\%s", vad_dir, vad_files[vf]);
-                swprintf_s(file_path, MAX_PATH, L"%s\\%s", drivers_staging, vad_files[vf]);
-                if (GetFileAttributesW(vad_src) != INVALID_FILE_ATTRIBUTES)
-                    CopyFileW(vad_src, file_path, FALSE);
-            }
-        }
-    }
+    stage_guest_drivers(res_dir, staging, NULL);
 
     /* SSH MSI — copy to staging root if ssh_enabled */
     if (ssh_enabled) {
@@ -1338,7 +1294,8 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
                                        const wchar_t *res_dir,
                                        BOOL ssh_enabled,
                                        BOOL nat_network,
-                                       const wchar_t *lang)
+                                       const wchar_t *lang,
+                                       const wchar_t *input_locale)
 {
     wchar_t dir[MAX_PATH];
     wchar_t staging[MAX_PATH];
@@ -1366,7 +1323,7 @@ HRESULT iso_create_instance_resources(const wchar_t *iso_path,
 
     /* unattend.xml (NOT autounattend.xml — post-sysprep mini-setup uses this name) */
     swprintf_s(file_path, MAX_PATH, L"%s\\unattend.xml", staging);
-    if (!generate_unattend_instance(file_path, vm_name, admin_user, admin_pass, lang)) {
+    if (!generate_unattend_instance(file_path, vm_name, admin_user, admin_pass, lang, input_locale)) {
         ui_log(L"Error: failed to write instance unattend.xml");
         SecureZeroMemory(admin_pass, wcslen(admin_pass) * sizeof(wchar_t));
         remove_staging_dir(staging);
@@ -1500,15 +1457,6 @@ BOOL generate_vhdx_setupcomplete(const wchar_t *output_path, BOOL ssh_enabled)
     return rc == 0;
 }
 
-/* Find the exe directory (directory containing AppSandbox.exe) */
-static void get_exe_dir(wchar_t *out, size_t out_len)
-{
-    wchar_t *slash;
-    GetModuleFileNameW(NULL, out, (DWORD)out_len);
-    slash = wcsrchr(out, L'\\');
-    if (slash) *slash = L'\0';
-}
-
 /* Recursively enumerate files in a directory matching semicolon-separated glob filters.
    Writes matching files as manifest entries to the file handle.
    host_prefix: the host-side base path (e.g. C:\Windows\System32\DriverStore\...).
@@ -1620,172 +1568,7 @@ int generate_vhdx_manifest(const wchar_t *manifest_path,
         }
     }
 
-    /* 3. VDD driver files */
-    {
-        const wchar_t *vdd_files[] = {
-            L"AppSandboxVDD.dll", L"AppSandboxVDD.inf",
-            L"AppSandboxVDD.cat", L"AppSandboxVDD.cer", L"devcon.exe"
-        };
-        wchar_t vdd_dir[MAX_PATH];
-        BOOL found_vdd = FALSE;
-        int vf;
-
-        /* Search for VDD files in res_dir\drivers, exe_dir\drivers, or exe_dir */
-        if (res_dir) {
-            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", res_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_vdd = TRUE;
-        }
-        if (!found_vdd) {
-            swprintf_s(vdd_dir, MAX_PATH, L"%s\\drivers", exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_vdd = TRUE;
-        }
-        if (!found_vdd) {
-            wcscpy_s(vdd_dir, MAX_PATH, exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVDD.dll", vdd_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_vdd = TRUE;
-        }
-
-        if (found_vdd) {
-            for (vf = 0; vf < 5; vf++) {
-                swprintf_s(src, MAX_PATH, L"%s\\%s", vdd_dir, vdd_files[vf]);
-                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
-                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, vdd_files[vf]);
-                    count++;
-                }
-            }
-        }
-    }
-
-    /* 3a. VAD driver files */
-    {
-        const wchar_t *vad_files[] = {
-            L"AppSandboxVAD.sys", L"AppSandboxVAD.inf",
-            L"AppSandboxVAD.cat", L"AppSandboxVAD.cer"
-        };
-        wchar_t vad_dir[MAX_PATH];
-        BOOL found_vad = FALSE;
-        int vf;
-
-        if (res_dir) {
-            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", res_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_vad = TRUE;
-        }
-        if (!found_vad) {
-            swprintf_s(vad_dir, MAX_PATH, L"%s\\drivers", exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_vad = TRUE;
-        }
-        if (!found_vad) {
-            wcscpy_s(vad_dir, MAX_PATH, exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxVAD.sys", vad_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_vad = TRUE;
-        }
-
-        if (found_vad) {
-            for (vf = 0; vf < 4; vf++) {
-                swprintf_s(src, MAX_PATH, L"%s\\%s", vad_dir, vad_files[vf]);
-                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
-                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, vad_files[vf]);
-                    count++;
-                }
-            }
-        }
-    }
-
-    /* 3a-i. AppSandboxSHM (ivshmem shared-memory transport) driver files.
-       Harmless on a Windows host (no ivshmem PCI device, so SetupComplete's devcon
-       update is a no-op) but staged for parity with the macOS builder and so a
-       release-signed Windows build carries the same payload. Existence-gated: if the
-       driver isn't built into res_dir\drivers/exe_dir\drivers, nothing is staged. */
-    {
-        const wchar_t *shm_files[] = {
-            L"AppSandboxSHM.sys", L"AppSandboxSHM.inf",
-            L"AppSandboxSHM.cat", L"AppSandboxSHM.cer"
-        };
-        wchar_t shm_dir[MAX_PATH];
-        BOOL found_shm = FALSE;
-        int vf;
-
-        if (res_dir) {
-            swprintf_s(shm_dir, MAX_PATH, L"%s\\drivers", res_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxSHM.sys", shm_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_shm = TRUE;
-        }
-        if (!found_shm) {
-            swprintf_s(shm_dir, MAX_PATH, L"%s\\drivers", exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxSHM.sys", shm_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_shm = TRUE;
-        }
-        if (!found_shm) {
-            wcscpy_s(shm_dir, MAX_PATH, exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\AppSandboxSHM.sys", shm_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_shm = TRUE;
-        }
-
-        if (found_shm) {
-            for (vf = 0; vf < 4; vf++) {
-                swprintf_s(src, MAX_PATH, L"%s\\%s", shm_dir, shm_files[vf]);
-                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
-                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, shm_files[vf]);
-                    count++;
-                }
-            }
-        }
-    }
-
-    /* 3a-ii. NetKVM (virtio-net NIC) driver files + netkvmp.exe + license. WHQL-signed
-       (no cert). No-op on a Windows host (Hyper-V synthetic NIC; no virtio-net device).
-       netkvmp.exe must sit beside the INF (the INF CopyFiles-es it). Existence-gated. */
-    {
-        const wchar_t *net_files[] = {
-            L"netkvm.inf", L"netkvm.sys", L"netkvm.cat",
-            L"netkvmp.exe", L"virtio-win_license.txt"
-        };
-        wchar_t net_dir[MAX_PATH];
-        BOOL found_net = FALSE;
-        int vf;
-
-        if (res_dir) {
-            swprintf_s(net_dir, MAX_PATH, L"%s\\drivers", res_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\netkvm.inf", net_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_net = TRUE;
-        }
-        if (!found_net) {
-            swprintf_s(net_dir, MAX_PATH, L"%s\\drivers", exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\netkvm.inf", net_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_net = TRUE;
-        }
-        if (!found_net) {
-            wcscpy_s(net_dir, MAX_PATH, exe_dir);
-            swprintf_s(src, MAX_PATH, L"%s\\netkvm.inf", net_dir);
-            if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES)
-                found_net = TRUE;
-        }
-
-        if (found_net) {
-            for (vf = 0; vf < 5; vf++) {
-                swprintf_s(src, MAX_PATH, L"%s\\%s", net_dir, net_files[vf]);
-                if (GetFileAttributesW(src) != INVALID_FILE_ATTRIBUTES) {
-                    fwprintf(mf, L"%s\t\\Windows\\AppSandbox\\drivers\\%s\n", src, net_files[vf]);
-                    count++;
-                }
-            }
-        }
-    }
+    count += stage_guest_drivers(res_dir, NULL, mf);
 
     /* 3b. SSH MSI */
     if (ssh_enabled) {
@@ -1877,308 +1660,16 @@ BOOL vm_load_language_json(const wchar_t *vhdx_path, wchar_t *lang_out, int lang
     return FALSE;
 }
 
-/* ---- SHA-512 crypt (glibc $6$ format) ----
- *
- * Linux passwd/shadow stores hashed passwords in crypt(3) format. The
- * guest's firstboot plants the admin password via `usermod -p <hash>`,
- * which needs a string in this format — plain text isn't accepted. We
- * can't shell out to `mkpasswd` (not present on Windows), and OpenSSL
- * isn't guaranteed. So implement Ulrich Drepper's SHA-512 crypt
- * algorithm on top of Win32 CNG's SHA-512 primitive.
- *
- * Reference: https://www.akkadia.org/drepper/sha-crypt.html
- *            https://www.akkadia.org/drepper/SHA-crypt.txt
- */
-
-#define SHA512_DIGEST_LEN 64
-
-typedef struct {
-    const void *data;
-    ULONG       len;
-} sha512_part_t;
-
-/* One-shot SHA-512: hash a list of (data, len) parts and write the 64-byte
-   digest to `out`. Returns TRUE on success. */
-static BOOL sha512_oneshot(const sha512_part_t *parts,
-                            int num_parts, BYTE out[SHA512_DIGEST_LEN])
-{
-    BCRYPT_ALG_HANDLE  hAlg = NULL;
-    BCRYPT_HASH_HANDLE hHash = NULL;
-    NTSTATUS status;
-    BOOL ok = FALSE;
-    int i;
-
-    status = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA512_ALGORITHM, NULL, 0);
-    if (status != 0) return FALSE;
-
-    status = BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0);
-    if (status != 0) goto done;
-
-    for (i = 0; i < num_parts; i++) {
-        if (parts[i].len == 0) continue;
-        status = BCryptHashData(hHash, (PUCHAR)parts[i].data, parts[i].len, 0);
-        if (status != 0) goto done;
-    }
-
-    status = BCryptFinishHash(hHash, out, SHA512_DIGEST_LEN, 0);
-    if (status == 0) ok = TRUE;
-
-done:
-    if (hHash) BCryptDestroyHash(hHash);
-    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
-    return ok;
-}
-
-/* GNU crypt b64 alphabet — note "./" prefix and the rest is digits, upper, lower. */
-static const char crypt_b64[] =
-    "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-/* Encode three bytes as four crypt-b64 chars, in the specific order Drepper
-   defined. n = number of chars to emit (1..4). */
-static void crypt_b64_3(unsigned b2, unsigned b1, unsigned b0, int n, char **out)
-{
-    unsigned w = (b2 << 16) | (b1 << 8) | b0;
-    while (n-- > 0) {
-        *(*out)++ = crypt_b64[w & 0x3f];
-        w >>= 6;
-    }
-}
-
-/* Drepper SHA-512 crypt. `key` is the password bytes; `salt` is up to 16
-   bytes from the crypt_b64 alphabet. Writes the encoded result (including
-   the "$6$<salt>$" prefix) into `out`. `out_size` must be >= 110.
-   Returns the number of chars written (not including NUL), or 0 on error. */
-static int sha512_crypt(const char *key, size_t key_len,
-                         const char *salt, size_t salt_len,
-                         char *out, size_t out_size)
-{
-    /* Algorithm uses two "rolling" SHA-512 inputs: digest A (the per-round
-       hash) and digest B (a key-derived seed used to padding-extend A). */
-    BYTE alt[SHA512_DIGEST_LEN];   /* digest B (intermediate) */
-    BYTE digest[SHA512_DIGEST_LEN]; /* digest A / running hash C */
-    BYTE p_seq[SHA512_DIGEST_LEN]; /* DP digest, expanded to P below */
-    BYTE s_seq[SHA512_DIGEST_LEN]; /* DS digest, expanded to S below */
-    BYTE *P = NULL, *S = NULL;
-    int rc = 0;
-    size_t cnt;
-    int rounds = 5000;  /* default rounds for $6$ */
-    char *cp;
-    int i;
-
-    sha512_part_t parts[64];
-    int n;
-
-    if (key_len > 256 || salt_len > 16 || out_size < 110)
-        return 0;
-
-    /* --- Step 4-8: compute digest B = SHA512(key || salt || key) --- */
-    n = 0;
-    parts[n].data = key;  parts[n].len = (ULONG)key_len; n++;
-    parts[n].data = salt; parts[n].len = (ULONG)salt_len; n++;
-    parts[n].data = key;  parts[n].len = (ULONG)key_len; n++;
-    if (!sha512_oneshot(parts, n, alt)) return 0;
-
-    /* --- Step 1-3, 9-12: digest A = SHA512(key, salt, then key-len bytes
-       from alt (full 64-byte blocks at a time), then key-bit-pattern feeds.) */
-    n = 0;
-    parts[n].data = key;  parts[n].len = (ULONG)key_len; n++;
-    parts[n].data = salt; parts[n].len = (ULONG)salt_len; n++;
-
-    /* Feed full 64-byte blocks of alt for each 64-byte chunk of key length */
-    cnt = key_len;
-    while (cnt > SHA512_DIGEST_LEN) {
-        parts[n].data = alt; parts[n].len = SHA512_DIGEST_LEN; n++;
-        cnt -= SHA512_DIGEST_LEN;
-    }
-    if (cnt > 0) {
-        parts[n].data = alt; parts[n].len = (ULONG)cnt; n++;
-    }
-
-    /* For each bit of key_len (low bit first), alternately feed alt or key */
-    for (cnt = key_len; cnt > 0; cnt >>= 1) {
-        if (cnt & 1) {
-            parts[n].data = alt; parts[n].len = SHA512_DIGEST_LEN; n++;
-        } else {
-            parts[n].data = key; parts[n].len = (ULONG)key_len; n++;
-        }
-    }
-
-    if (!sha512_oneshot(parts, n, digest)) return 0;
-
-    /* --- Steps 13-15: DP = SHA512(key repeated key_len times). Number of
-       feeds equals key length, which can be larger than parts[]. Use
-       incremental hashing so we don't care about parts[] capacity here. */
-    {
-        BCRYPT_ALG_HANDLE  hAlg = NULL;
-        BCRYPT_HASH_HANDLE hHash = NULL;
-        NTSTATUS status;
-        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA512_ALGORITHM, NULL, 0) != 0) goto cleanup;
-        if (BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0) != 0) {
-            BCryptCloseAlgorithmProvider(hAlg, 0); goto cleanup;
-        }
-        for (cnt = 0; cnt < key_len; cnt++) {
-            status = BCryptHashData(hHash, (PUCHAR)key, (ULONG)key_len, 0);
-            if (status != 0) {
-                BCryptDestroyHash(hHash);
-                BCryptCloseAlgorithmProvider(hAlg, 0);
-                goto cleanup;
-            }
-        }
-        status = BCryptFinishHash(hHash, p_seq, SHA512_DIGEST_LEN, 0);
-        BCryptDestroyHash(hHash);
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        if (status != 0) goto cleanup;
-    }
-
-    /* Expand DP into P: floor(key_len / 64) full copies + (key_len % 64) bytes */
-    P = (BYTE *)malloc(key_len > 0 ? key_len : 1);
-    if (!P) return 0;
-    {
-        size_t left = key_len;
-        BYTE *dst = P;
-        while (left >= SHA512_DIGEST_LEN) {
-            memcpy(dst, p_seq, SHA512_DIGEST_LEN);
-            dst += SHA512_DIGEST_LEN;
-            left -= SHA512_DIGEST_LEN;
-        }
-        if (left) memcpy(dst, p_seq, left);
-    }
-
-    /* --- Steps 16-18: DS = SHA512(salt repeated (16 + digest[0]) times).
-       digest[0] is 0..255 so reps can be up to 271 — way past parts[]
-       capacity, so incremental again. */
-    {
-        BCRYPT_ALG_HANDLE  hAlg = NULL;
-        BCRYPT_HASH_HANDLE hHash = NULL;
-        NTSTATUS status;
-        int reps = 16 + digest[0];
-
-        if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA512_ALGORITHM, NULL, 0) != 0) goto cleanup;
-        if (BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0) != 0) {
-            BCryptCloseAlgorithmProvider(hAlg, 0);
-            goto cleanup;
-        }
-        for (i = 0; i < reps; i++) {
-            status = BCryptHashData(hHash, (PUCHAR)salt, (ULONG)salt_len, 0);
-            if (status != 0) { BCryptDestroyHash(hHash); BCryptCloseAlgorithmProvider(hAlg, 0); goto cleanup; }
-        }
-        status = BCryptFinishHash(hHash, s_seq, SHA512_DIGEST_LEN, 0);
-        BCryptDestroyHash(hHash);
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-        if (status != 0) goto cleanup;
-    }
-
-    /* Expand DS into S */
-    S = (BYTE *)malloc(salt_len > 0 ? salt_len : 1);
-    if (!S) goto cleanup;
-    {
-        size_t left = salt_len;
-        BYTE *dst = S;
-        while (left >= SHA512_DIGEST_LEN) {
-            memcpy(dst, s_seq, SHA512_DIGEST_LEN);
-            dst += SHA512_DIGEST_LEN;
-            left -= SHA512_DIGEST_LEN;
-        }
-        if (left) memcpy(dst, s_seq, left);
-    }
-
-    /* --- Step 21: main loop, 5000 rounds. Each round hashes a sequence of
-       (P, S, prev_digest) chosen by the round index parity vs 2/3/7. */
-    for (i = 0; i < rounds; i++) {
-        n = 0;
-        if (i & 1) { parts[n].data = P; parts[n].len = (ULONG)key_len; n++; }
-        else       { parts[n].data = digest; parts[n].len = SHA512_DIGEST_LEN; n++; }
-        if (i % 3) { parts[n].data = S; parts[n].len = (ULONG)salt_len; n++; }
-        if (i % 7) { parts[n].data = P; parts[n].len = (ULONG)key_len; n++; }
-        if (i & 1) { parts[n].data = digest; parts[n].len = SHA512_DIGEST_LEN; n++; }
-        else       { parts[n].data = P; parts[n].len = (ULONG)key_len; n++; }
-        if (!sha512_oneshot(parts, n, digest)) goto cleanup;
-    }
-
-    /* --- Step 22: encode digest into crypt_b64 form, in a specific 21-group
-       permutation defined by the spec. Final char encodes the leftover byte. */
-    cp = out;
-    cp += sprintf_s(cp, out_size, "$6$");
-    if (salt_len > 0) {
-        memcpy(cp, salt, salt_len);
-        cp += salt_len;
-    }
-    *cp++ = '$';
-
-    crypt_b64_3(digest[ 0], digest[21], digest[42], 4, &cp);
-    crypt_b64_3(digest[22], digest[43], digest[ 1], 4, &cp);
-    crypt_b64_3(digest[44], digest[ 2], digest[23], 4, &cp);
-    crypt_b64_3(digest[ 3], digest[24], digest[45], 4, &cp);
-    crypt_b64_3(digest[25], digest[46], digest[ 4], 4, &cp);
-    crypt_b64_3(digest[47], digest[ 5], digest[26], 4, &cp);
-    crypt_b64_3(digest[ 6], digest[27], digest[48], 4, &cp);
-    crypt_b64_3(digest[28], digest[49], digest[ 7], 4, &cp);
-    crypt_b64_3(digest[50], digest[ 8], digest[29], 4, &cp);
-    crypt_b64_3(digest[ 9], digest[30], digest[51], 4, &cp);
-    crypt_b64_3(digest[31], digest[52], digest[10], 4, &cp);
-    crypt_b64_3(digest[53], digest[11], digest[32], 4, &cp);
-    crypt_b64_3(digest[12], digest[33], digest[54], 4, &cp);
-    crypt_b64_3(digest[34], digest[55], digest[13], 4, &cp);
-    crypt_b64_3(digest[56], digest[14], digest[35], 4, &cp);
-    crypt_b64_3(digest[15], digest[36], digest[57], 4, &cp);
-    crypt_b64_3(digest[37], digest[58], digest[16], 4, &cp);
-    crypt_b64_3(digest[59], digest[17], digest[38], 4, &cp);
-    crypt_b64_3(digest[18], digest[39], digest[60], 4, &cp);
-    crypt_b64_3(digest[40], digest[61], digest[19], 4, &cp);
-    crypt_b64_3(digest[62], digest[20], digest[41], 4, &cp);
-    crypt_b64_3(       0,         0, digest[63], 2, &cp);
-
-    *cp = '\0';
-    rc = (int)(cp - out);
-
-cleanup:
-    if (P) { SecureZeroMemory(P, key_len); free(P); }
-    if (S) { SecureZeroMemory(S, salt_len); free(S); }
-    SecureZeroMemory(digest, sizeof(digest));
-    SecureZeroMemory(alt, sizeof(alt));
-    SecureZeroMemory(p_seq, sizeof(p_seq));
-    SecureZeroMemory(s_seq, sizeof(s_seq));
-    return rc;
-}
-
-/* Public-ish wrapper: hash a wide-char password into glibc $6$ format.
-   Generates a fresh random 16-char salt. Wipes the UTF-8 conversion of the
-   password from memory after use. Returns TRUE on success. */
 BOOL unix_password_hash(const wchar_t *plain, char *hash_out, size_t hash_out_size)
 {
+    if (!plain) return FALSE;
     char utf8[512];
-    int  utf8_len;
-    char salt[17];
-    BYTE salt_raw[12];
-    int  i, rc;
-
-    if (!plain || !hash_out || hash_out_size < 110) return FALSE;
-
-    utf8_len = WideCharToMultiByte(CP_UTF8, 0, plain, -1, utf8, sizeof(utf8) - 1, NULL, NULL);
-    if (utf8_len <= 0) return FALSE;
-    /* WideCharToMultiByte includes the NUL in the count when input is
-       NUL-terminated. Trim it for the hash input. */
-    if (utf8[utf8_len - 1] == '\0') utf8_len--;
-
-    /* 16-char crypt_b64 salt from 12 random bytes (96 bits of entropy). */
-    if (BCryptGenRandom(NULL, salt_raw, sizeof(salt_raw),
-                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-        SecureZeroMemory(utf8, sizeof(utf8));
-        return FALSE;
-    }
-    for (i = 0; i < 16; i++) {
-        /* Pack 3 random bytes -> 4 b64 chars, take 16 of them. */
-        unsigned b = salt_raw[i % sizeof(salt_raw)];
-        salt[i] = crypt_b64[b & 0x3f];
-    }
-    salt[16] = '\0';
-
-    rc = sha512_crypt(utf8, (size_t)utf8_len, salt, 16, hash_out, hash_out_size);
+    int length = WideCharToMultiByte(CP_UTF8, 0, plain, -1, utf8, sizeof(utf8) - 1, NULL, NULL);
+    if (length <= 0) return FALSE;
+    int result = asb_linux_password_hash(utf8, (size_t)length - 1, hash_out, hash_out_size);
     SecureZeroMemory(utf8, sizeof(utf8));
-    SecureZeroMemory(salt_raw, sizeof(salt_raw));
-    return rc > 0;
+    return result > 0;
 }
-
 
 /* Lay out everything that setup.sh expects under staging\extras\.
  *

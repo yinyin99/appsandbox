@@ -55,6 +55,8 @@
 #include "headless_vm.h"
 #include "vm_gamepad.h"
 #include "file_transfer.h"
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -260,6 +262,9 @@ struct VmDisplayIdd {
     BOOL                    present_ready;
     BOOL                    render_pending;
     volatile LONG           render_requested;
+    volatile LONG64         pointer_tick;    /* Fork: last pointer move over the viewer */
+    volatile LONG           pointer_period;  /* Fork: ms between redraws while it moves */
+    LONGLONG                present_qpc;     /* Fork: last Present, render thread only */
     volatile LONG           resize_requested;
     volatile LONG           gpu_refresh_requested;
     CONDITION_VARIABLE      gpu_refresh_done;
@@ -2220,9 +2225,29 @@ static HRESULT idd_shared_acquire(VmDisplayIdd *d, DWORD timeout)
     return hr;
 }
 
+static BOOL idd_pointer_active(VmDisplayIdd *d)
+{
+    return GetTickCount64() - (ULONGLONG)d->pointer_tick < 100;
+}
+
+/* Fork: with G-Sync/VRR a directly presented viewer sets the monitor's refresh rate. A still
+   guest picture then drops it to ~10 Hz, and the pointer with it, so redraw the last frame while
+   the pointer moves. Returns the ms until the next redraw is due (0 = now, INFINITE = idle). */
+static DWORD idd_pointer_redraw_in(VmDisplayIdd *d)
+{
+    LARGE_INTEGER now, frequency;
+    LONGLONG elapsed;
+    if (!idd_pointer_active(d)) return INFINITE;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    elapsed = (now.QuadPart - d->present_qpc) * 1000 / frequency.QuadPart;
+    return elapsed >= d->pointer_period ? 0 : (DWORD)(d->pointer_period - elapsed);
+}
+
 static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
 {
     VmDisplayIdd *d = (VmDisplayIdd *)parameter;
+    BOOL fine_timer = FALSE;
     DWORD task_index = 0;
     HANDLE task = AvSetMmThreadCharacteristicsW(L"Playback", &task_index);
     while (!d->stop) {
@@ -2262,13 +2287,18 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
         }
         render = render || (d->frame_dirty && d->rtv != NULL);
         LeaveCriticalSection(&d->frame_cs);
-        timeout = render || d->render_pending ? 0 : 16;
+        if (fine_timer != idd_pointer_active(d)) {
+            fine_timer = !fine_timer;
+            if (fine_timer) timeBeginPeriod(1);
+            else timeEndPeriod(1);
+        }
+        timeout = render || d->render_pending ? 0 : min(16, max(1, idd_pointer_redraw_in(d)));
         for (i = 0; i < DISPLAY_GPU_SLOTS; ++i) {
             if (idd_shared_acquire(d, timeout) != S_OK) break;
             render = TRUE;
             timeout = 0;
         }
-        if (render || d->render_pending) d3d_render_frame(d);
+        if (render || d->render_pending || !idd_pointer_redraw_in(d)) d3d_render_frame(d);
         if (d->stop) break;
         EnterCriticalSection(&d->frame_cs);
         can_acquire = idd_shared_can_acquire(d);
@@ -2277,11 +2307,14 @@ static DWORD WINAPI idd_shared_thread_proc(LPVOID parameter)
             (d->composition && d->rtv && can_acquire && !d->present_ready))) {
             events[count++] = d->present_event;
         } else if (can_acquire && !d->render_pending) continue;
-        wait = WaitForMultipleObjects(count, events, FALSE, screenshot_pending ? 1 : 1000);
+        timeout = screenshot_pending ? 1 : 1000;
+        if (!d->render_pending) timeout = min(timeout, max(1, idd_pointer_redraw_in(d)));
+        wait = WaitForMultipleObjects(count, events, FALSE, timeout);
         if (count == 2 && wait == WAIT_OBJECT_0 + 1) d->present_ready = TRUE;
         else if (wait == WAIT_TIMEOUT && !d->composition) InterlockedExchange(&d->render_requested, 1);
         else if (wait == WAIT_FAILED) d3d_recover(d);
     }
+    if (fine_timer) timeEndPeriod(1);
     if (task) AvRevertMmThreadCharacteristics(task);
     return 0;
 }
@@ -3162,6 +3195,11 @@ static void d3d_render_frame(VmDisplayIdd *d)
     hr = d->swap_chain->lpVtbl->Present(d->swap_chain,
         (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? 0 : 1,
         (d->swap_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        d->present_qpc = now.QuadPart;
+    }
     if (FAILED(hr)) d3d_recover(d);
     return;
 
@@ -4917,6 +4955,13 @@ static LRESULT CALLBACK idd_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             d->mouse_in = TRUE;
             if (!d->relative_mouse && !d->cursor_visible)
                 idd_update_relative_mouse(d);
+            if (!d->relative_mouse) {
+                BOOL idle = !idd_pointer_active(d);
+                /* Rounded up, so redraws stay inside the monitor's VRR range. */
+                if (idle) d->pointer_period = 1000 / idd_monitor_refresh(d->hwnd, DISPLAY_MAX_WINDOWS_REFRESH) + 1;
+                d->pointer_tick = (LONG64)GetTickCount64();
+                if (idle && d->shared_wake) SetEvent(d->shared_wake);
+            }
 
             idd_pointer_event_position(d, msg, lp);
         }

@@ -390,7 +390,8 @@ static int gamepad_worker(void *context)
 
 static void handle_conn(AsbConn *c)
 {
-    InputPacket pkt;
+    InputPacket pkt, next = {0};
+    BOOL have_next = FALSE;
     PhysicalKeyState keys = {0};
     GamepadWorker worker={.client=c};
     asb_set_timeout(c,0,2000);
@@ -407,7 +408,10 @@ static void handle_conn(AsbConn *c)
     input_log("Sent ready signal to host. Entering recv loop.");
 
     for (;;) {
-        int n = recv_full(c, &pkt, (int)sizeof(pkt));
+        int n = (int)sizeof(pkt);
+        if (have_next) pkt = next;
+        else n = recv_full(c, &pkt, (int)sizeof(pkt));
+        have_next = FALSE;
         if (n <= 0) {
             input_log("%s after %u packets.",
                        n == 0 ? "Host disconnected" : "recv error", pkt_count);
@@ -469,6 +473,16 @@ static void handle_conn(AsbConn *c)
                 if (!input_reply(&worker, &error)) break;
             }
         } else {
+            /* Fork: SendInput takes ~0.7 ms and a gaming mouse sends a move every 1 ms, so a
+               short stall builds a queue. Skip queued moves a newer one replaces; anything
+               else still follows the move that preceded it. */
+            while (pkt.type == INPUT_MOUSE_MOVE && asb_poll(c, 0) > 0) {
+                if (recv_full(c, &next, (int)sizeof(next)) <= 0) break;
+                have_next = next.magic != INPUT_MAGIC || next.type != INPUT_MOUSE_MOVE;
+                if (have_next) break;
+                pkt = next;
+                pkt_count++;
+            }
             inject_input(&pkt, mouse_version);
         }
     }

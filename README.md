@@ -7,6 +7,7 @@
 | Viewer window | A connection bar in fullscreen that can be dragged and docked to any screen edge (position remembered); Ctrl+Alt+Enter toggles fullscreen and Ctrl+Alt+End sends Ctrl+Alt+Del; General settings for the default window mode (window or fullscreen) and remembering window size and position. |
 | Snapshot fix | Fixes "Take snapshot" silently reverting the VM to the original base disk; snapshots now capture the current disk, record their parent, and deletes that would orphan dependent disks are refused. |
 | Files on paste | Files copied on the PC reach a Windows guest only when you paste them there, so a big copy on the PC can't freeze the viewer or fill the VM's disk. Up to 1 GB pastes in place; larger pastes ask first (with a free-space check) and copy into `Downloads\From PC` (needs the updated guest clipboard helper). |
+| Smooth mouse | Fast mouse movement no longer lags in a Windows guest: queued moves are merged instead of replayed one by one, and with G-Sync the monitor no longer drops to about 10 Hz while the pointer moves over a still picture. |
 
 All fork changes live on `main`.
 
